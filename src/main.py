@@ -1,15 +1,29 @@
-import config
+# import config
+#
+# import sys
+#
+# from PySide6.QtWidgets import QApplication
+# from app.ui import MainWindow
+#
+# if __name__ == "__main__":
+#     app = QApplication(sys.argv)
+#
+#     window = MainWindow()
+#     window.show()
+#
+#     sys.exit(app.exec())
 
-import sys
+from core.map import Map
 
-from PySide6.QtWidgets import QApplication
-from app.ui import MainWindow
+world = Map(
+    rows=30,
+    cols=40,
+    seed=42,
+)
 
-if __name__ == "__main__":
-    app = QApplication(sys.argv)
+print(world.grid)
+print(world.chunks)
 
-    window = MainWindow()
-    window.show()
-
-    sys.exit(app.exec())
-
+print("Obstacles:", world.obstacle_count)
+print("Free:", world.free_count)
+print("Ratio:", world.obstacle_ratio)

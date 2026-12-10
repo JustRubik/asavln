@@ -10,7 +10,7 @@ Cấu trúc giả định, không là bản cuối cùng.
 project/
 │
 ├── app/
-│   ├── ui.py           # toàn bộ logic ui của app, bao gồm cả renderer
+│   ├── ui.py           # toàn bộ logic ui của app
 │   ├── map_view.py     # phần bản đồ
 │   ├── result.py       # phần bản đồ kết quả thu được + chỉ số CR (colored rate)
 │   └── conn.py         # connection tới core/
