@@ -1,0 +1,73 @@
+#VRML_SIM R2025a utf8
+
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/backgrounds/protos/TexturedBackground.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/backgrounds/protos/TexturedBackgroundLight.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/floors/protos/RectangleArena.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/apartment_structure/protos/Wall.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/robots/robotis/turtlebot/protos/TurtleBot3Burger.proto"
+
+WorldInfo {
+}
+Viewpoint {
+  orientation 0.4678288512360181 0.4697466440751096 -0.7486482861339896 1.8523881162601006
+  position 0.5973852659985998 2.2763561794086455 4.614937107525619
+}
+TexturedBackground {
+}
+TexturedBackgroundLight {
+}
+RectangleArena {
+  rotation 1 0 0 0
+  floorSize 2 2
+}
+Wall {
+  translation 0.2 0.3 0
+  rotation 0 0 1 1.5708
+  name "wall(3)"
+  size 0.3 0.1 0.3
+}
+Wall {
+  translation -0.7 0 0
+  rotation 0 0 1 1.5708
+  name "wall(1)"
+  size 1 0.1 0.3
+}
+Wall {
+  translation -0.25 -0.49 0
+  size 1 0.1 0.3
+}
+Wall {
+  translation -0.25 0.5 0
+  name "wall(2)"
+  size 1 0.1 0.3
+}
+Wall {
+  translation 0.6 0.2 0
+  name "wall(4)"
+  size 0.8 0.1 0.3
+}
+TurtleBot3Burger {
+  hidden position_0_0 3515.275237080466
+  hidden position_0_1 1568.4534338484943
+  hidden position_0_2 311.86169510870036
+  hidden position2_0_2 3.836373291120229
+  hidden position3_0_2 -3275.1700313041224
+  hidden linearVelocity_0 0.03161385679083789 -0.01728276583335367 4.7361642181641267e-07
+  hidden angularVelocity_0 -1.922458821894359e-05 1.0674151106077446e-05 1.0801061742452671
+  hidden rotation_8 0 1 0 3.0531333233315294
+  hidden linearVelocity_8 0.04098654922428322 0.07622788679431476 -4.104997292058067e-07
+  hidden angularVelocity_8 -2.559845305729069 1.382698067743458 1.0992705319412766
+  hidden rotation_9 -0.9369426548096489 9.665486992570924e-07 -0.34948313492543975 3.141588420501982
+  hidden linearVelocity_9 -0.040986281310459304 -0.07644027522646726 -8.136881457944284e-08
+  hidden angularVelocity_9 2.559807410187973 -1.3826749585848002 1.0993289850099703
+  hidden rotation_10 0.30442918173258915 -0.6812760116415882 -0.6657220660841555 0.6557036738943052
+  hidden linearVelocity_10 0.07715781328323935 -0.04153370494599611 1.5011951263436603e-06
+  hidden angularVelocity_10 10.383426258483555 19.28945330835183 0.4209407460440092
+  translation 0.8958305210737528 0.030510854178712906 -0.00024585473675417524
+  rotation 0.0023450675766670016 -0.0038614263838015225 0.9999897949701004 1.0958456327009762
+  controller "my_controller_1"
+  controllerArgs [
+    ""
+  ]
+  supervisor TRUE
+}
