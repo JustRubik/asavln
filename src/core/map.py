@@ -319,3 +319,23 @@ class Map:
 
     def set_obstacle(self, r, c, value=True):
         self.grid[r][c] = OBSTACLE if value else FREE
+
+
+# # Debug map.py
+# # Using in main.py
+#
+# from core.map import Map
+#
+# world = Map(
+#     rows=30,
+#     cols=40,
+#     seed=42,
+# )
+#
+# print(world.grid)
+# print(world.chunks)
+#
+# print("Obstacles:", world.obstacle_count)
+# print("Free:", world.free_count)
+# print("Ratio:", world.obstacle_ratio)
+
