@@ -27,8 +27,8 @@ class Map:
         max_chunk_retries: int = 4,
         max_map_attempts: int = 100,
     ):
-        if rows < 1 or cols < 1:
-            raise ValueError("Map dimensions must be positive.")
+        if rows < 10 or cols < 10:
+            raise ValueError("Map rows or cols must be at leaste 10 cells")
 
         self.rows = rows
         self.cols = cols

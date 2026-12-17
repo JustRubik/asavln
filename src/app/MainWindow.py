@@ -3,9 +3,8 @@
 # import sys
 
 from PySide6.QtCore import QSize
-
 # from PySide6.QtGui import QWindow
-from PySide6.QtWidgets import QMainWindow, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLayout, QMainWindow, QVBoxLayout, QWidget
 
 from app.render import MapRenderer
 from core.map import Map
@@ -28,10 +27,18 @@ class MainWindow(QMainWindow):
         # icon_path = Path(__file__).parent / "Assets" / "logo.png"
         # self.setWindowIcon(QIcon(str(icon_path)))
 
-        self.main_widget = QWidget(self)
-        self.setCentralWidget(self.main_widget)
+        main_widget = QWidget(self)
+        self.setCentralWidget(main_widget)
 
-        self.main_layout = QVBoxLayout(self.main_widget)
+        self.main_layout = QHBoxLayout(main_widget)
+
+        self.randomMap = QWidget(main_widget)
+        self.randomMapLayout = QVBoxLayout(self.randomMap)
+        self.slamMap = QWidget(main_widget)
+        self.slamMapLayout = QVBoxLayout(self.slamMap)
+
+        self.main_layout.addWidget(self.randomMap)
+        self.main_layout.addWidget(self.slamMap)
 
         # Menubar and Menu
         menu_bar = self.menuBar()
@@ -53,18 +60,17 @@ class MainWindow(QMainWindow):
         self.renderer = None
 
     def GenerateMap(self):
-        world = Map(
-            rows=20,
-            cols=30,
-            seed=42,
-        )
+        world = [
+            Map( rows=16, cols=32, seed=42 ),
+            Map( rows=10, cols=10, seed=12 ),
+        ]
 
         if self.renderer is not None:
             self.main_layout.removeWidget(self.renderer)
             self.renderer.deleteLater()
 
-        self.renderer = MapRenderer(world)
-        self.main_layout.addWidget(self.renderer)
+        self.renderer = MapRenderer(world[2])
+        self.randomMapLayout.addWidget(self.renderer)
 
     def About(self):
         pass

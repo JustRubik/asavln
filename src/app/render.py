@@ -4,11 +4,11 @@ from PySide6.QtWidgets import QWidget
 
 
 class MapRenderer(QWidget):
-    CELL_SIZE = 32
+    CELL_SIZE = 28
 
     FREE_COLORS = (
         QColor("#FFFFFF"),
-        QColor("#b1e6b8"),
+        QColor("#B1E6B8"),
     )
 
     OBSTACLE_COLOR = QColor("#202020")
@@ -44,7 +44,6 @@ class MapRenderer(QWidget):
         )
 
         self._draw_cells(painter)
-        self._draw_grid(painter)
         self._draw_boundary(painter)
 
         painter.end()
@@ -69,33 +68,6 @@ class MapRenderer(QWidget):
                     ),
                     color,
                 )
-
-    def _draw_grid(self, painter):
-        pen = QPen(self.GRID_COLOR)
-        pen.setWidth(1)
-
-        painter.setPen(pen)
-
-        width = self.world.cols * self.CELL_SIZE
-        height = self.world.rows * self.CELL_SIZE
-
-        for c in range(self.world.cols + 1):
-            x = c * self.CELL_SIZE
-            painter.drawLine(
-                x,
-                0,
-                x,
-                height,
-            )
-
-        for r in range(self.world.rows + 1):
-            y = r * self.CELL_SIZE
-            painter.drawLine(
-                0,
-                y,
-                width,
-                y,
-            )
 
     def _draw_boundary(self, painter):
         pen = QPen(self.BOUNDARY_COLOR)
