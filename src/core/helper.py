@@ -31,22 +31,22 @@ import math
 
 
 def wrap_angle(angle: float) -> float:
-    """Đưa góc (rad) về khoảng [-pi, pi)."""
+    # """Đưa góc (rad) về khoảng [-pi, pi)."""
     return (angle + math.pi) % (2.0 * math.pi) - math.pi
 
 
 def identity2() -> list[list[float]]:
-    """Trả về ma trận đơn vị 2x2."""
+    # """Trả về ma trận đơn vị 2x2."""
     return [[1.0, 0.0], [0.0, 1.0]]
 
 
 def mat2_transpose(m: list[list[float]]) -> list[list[float]]:
-    """Chuyển vị ma trận 2x2."""
+    # """Chuyển vị ma trận 2x2."""
     return [[m[0][0], m[1][0]], [m[0][1], m[1][1]]]
 
 
 def mat2_add(a: list[list[float]], b: list[list[float]]) -> list[list[float]]:
-    """Cộng hai ma trận 2x2."""
+    # """Cộng hai ma trận 2x2."""
     return [
         [a[0][0] + b[0][0], a[0][1] + b[0][1]],
         [a[1][0] + b[1][0], a[1][1] + b[1][1]],
@@ -54,7 +54,7 @@ def mat2_add(a: list[list[float]], b: list[list[float]]) -> list[list[float]]:
 
 
 def mat2_sub(a: list[list[float]], b: list[list[float]]) -> list[list[float]]:
-    """Trừ hai ma trận 2x2 (a - b)."""
+    # Trừ hai ma trận 2x2 (a - b).
     return [
         [a[0][0] - b[0][0], a[0][1] - b[0][1]],
         [a[1][0] - b[1][0], a[1][1] - b[1][1]],
@@ -62,7 +62,7 @@ def mat2_sub(a: list[list[float]], b: list[list[float]]) -> list[list[float]]:
 
 
 def mat2_mul(a: list[list[float]], b: list[list[float]]) -> list[list[float]]:
-    """Nhân hai ma trận 2x2 (a @ b)."""
+    # Nhân hai ma trận 2x2 (a @ b).
     return [
         [
             a[0][0] * b[0][0] + a[0][1] * b[1][0],
@@ -76,12 +76,12 @@ def mat2_mul(a: list[list[float]], b: list[list[float]]) -> list[list[float]]:
 
 
 def mat2_det(m: list[list[float]]) -> float:
-    """Tính định thức của ma trận 2x2."""
+    # Tính định thức của ma trận 2x2.
     return m[0][0] * m[1][1] - m[0][1] * m[1][0]
 
 
 def mat2_inv(m: list[list[float]]) -> list[list[float]] | None:
-    """Nghịch đảo ma trận 2x2; trả về None nếu gần suy biến."""
+    # Nghịch đảo ma trận 2x2; trả về None nếu gần suy biến.
     det = mat2_det(m)
     if abs(det) < 1e-12:
         return None

@@ -40,17 +40,14 @@ Xem thêm ở các tài liệu trong `specs/`
 
 #### Core
 
-- [ ] 2D environment
-- [ ] robot model
-- [ ] simulated LiDAR
-- [ ] odometry
-- [ ] SLAM
-- [ ] occupancy grid
-- [ ] localization
-- [ ] path planning
-- [ ] obstacle avoidance
-- [ ] cleaning/coverage
-- [ ] visualization
+- [x] 2D environment
+- [x] robot model
+- [x] simulated LiDAR
+- [x] SLAM
+- [x] occupancy grid
+- [x] localization
+- [x] obstacle avoidance
+- [x] visualization
 
 #### Extension (nếu còn time)
 
@@ -86,8 +83,8 @@ Xem thêm ở các tài liệu trong `specs/`
 
 
 
-## App
 
-Kích thước cửa sổ cụ thể (không quá lớn)
+## Cơ chế hoạt động:
 
+Xem docs/
 

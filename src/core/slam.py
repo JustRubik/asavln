@@ -1,32 +1,53 @@
 # ./src/core/slam.py
-"""Module FastSLAM 1.0 (pure Python, tương thích PySide6 qua vòng lặp / QTimer).
-
-Luồng chạy tuần tự:
-    1. MainWindow gọi map.generate() để hoàn tất bản đồ (gồm cả set_obstacle).
-    2. Sau khi map load xong, khởi tạo FastSlam1(grid_map, ...).
-    3. Renderer / MainWindow gọi slam.step() mỗi RELOAD_TIME_MS (ví dụ bằng QTimer).
-"""
+# Module FastSLAM 1.0 (pure Python, tuong thich PySide6 qua QTimer).
+#
+# Trang thai tung o tren slam_grid (tach ro da quet vs da di qua):
+#   - "?" (CELL_UNKNOWN)      : chua quet (chua xac dinh trong hay vat can)
+#   - " " (CELL_SCANNED_FREE) : da quet thay trong, nhung chua di qua / chua to
+#   - "." (CELL_VISITED)      : da quet va da di qua / da to
+#   - "#" (CELL_OBSTACLE)     : da quet thay vat can
+#
+# Chu ky tai moi o (5 tick = 5 * RELOAD_TIME_MS):
+#   - Tick 1: quet LiDAR huong den o hien tai (giu nguyen huong).
+#   - Tick 2..4: xoay phai 90 do va quet LiDAR (du 360 do, mui ten khop tia quet).
+#   - Tick 5: chon huong di ke tiep tu slam_grid + best_particle_pose theo 2 pha:
+#       * Uu tien bam bien trai tren o ke CELL_SCANNED_FREE (" "):
+#         Trai -> Thang -> Phai -> Sau.
+#       * Pha 1 (PHASE_EXPLORE): neu het o ke " ", BFS toi reachable frontier
+#         gan nhat (o di duoc ke it nhat 1 o "?"). Het frontier -> sang Pha 2.
+#       * Pha 2 (PHASE_FILL): BFS toi o CELL_SCANNED_FREE (" ") gan nhat con sot.
+#       * Dieu kien dung: khong con reachable frontier VA khong con reachable " ".
 
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
 import math
 import random
-from dataclasses import dataclass, field
 from typing import Any
 
-from helper import (
-    identity2, mat2_add, mat2_det, mat2_inv, mat2_mul,
-    mat2_sub, mat2_transpose, wrap_angle,
+from core.helper import (
+    identity2,
+    mat2_add,
+    mat2_det,
+    mat2_inv,
+    mat2_mul,
+    mat2_sub,
+    mat2_transpose,
+    wrap_angle,
 )
-
-from robot import (
-    DEFAULT_DIRECTION, DEFAULT_START_POS, LidarReading,
-    Robot, SlamMapBuffer,
+from core.robot import (
+    DEFAULT_DIRECTION,
+    DEFAULT_START_POS,
+    LidarReading,
+    Robot,
+    SlamMapBuffer,
 )
 
 
 # =============================================================================
-# INTERFACES CỦA slam.py
+# INTERFACES CUA slam.py
 # -----------------------------------------------------------------------------
 # 1. Dataclasses:
 #    - Landmark(mean, cov)
@@ -36,16 +57,16 @@ from robot import (
 #    [Public]
 #    - __init__(grid_map, num_particles, start_pos, direction, reload_time_ms,
 #               motion_noise_trans, motion_noise_rot,
-#               lidar_range_noise, lidar_bearing_noise, goal_pos)
+#               lidar_range_noise, lidar_bearing_noise)
 #    - step() -> dict[str, Any]
-#    - run(max_steps: int | None = None) -> dict[str, Any]
+#    - run(max_ticks: int | None = None) -> dict[str, Any]
 #    - get_best_particle() -> Particle
 #    - get_state() -> dict[str, Any]
 #    [Private]
 #    - _init_particles() -> list[Particle]
 #    - _motion_rotation_update(delta_rot: float) -> None
 #    - _motion_translation_update(delta_trans: float) -> None
-#    - _measurement_update(readings: list[LidarReading]) -> None
+#    - _measurement_update(readings: list[LidarReading]) -> list[tuple[float, float, bool]]
 #    - _associate_landmark(particle, z_range, z_bearing) -> int | None
 #    - _init_landmark(particle, z_range, z_bearing) -> None
 #    - _update_landmark_ekf(particle, landmark_id, z_range, z_bearing) -> float
@@ -53,63 +74,74 @@ from robot import (
 #    - _effective_sample_size() -> float
 #    - _resample_particles() -> None
 #    - _clone_particle(particle: Particle) -> Particle
-#    - _update_slam_grid(readings: list[LidarReading]) -> None
-#    - _mark_dead_end_if_needed() -> bool
-#    - _choose_next_direction() -> tuple[int, int] | None
-#    - _is_grid_blocked(row: int, col: int, include_dead_ends: bool = True) -> bool
+#    - _update_slam_grid(perceived: list[tuple[float, float, bool]]) -> None
+#    - _get_estimated_cell() -> tuple[int, int]
+#    - _left_wall_dirs(base_dir: tuple[int, int]) -> tuple[tuple[int, int], ...]
+#    - _choose_next_direction(cur_pos, base_dir) -> tuple[int, int] | None
+#    - _find_bfs_direction(start, base_dir, goal_check) -> tuple[int, int] | None
+#    - _find_bfs_direction_to_frontier(start, base_dir) -> tuple[int, int] | None
+#    - _find_bfs_direction_to_scanned_free(start, base_dir) -> tuple[int, int] | None
+#    - _is_frontier(row: int, col: int) -> bool
+#    - _count_cell_states() -> dict[str, int]
 #    - _in_bounds(row: int, col: int) -> bool
 #    - _count_passable_cells() -> int
 # =============================================================================
 
 
 # =============================================================================
-# CẤU HÌNH MẶC ĐỊNH (DỄ CHỈNH KHI DEBUG / BENCHMARK)
+# CAU HINH MAC DINH (CHINH TAI DAY KHI DEBUG / BENCHMARK)
 # =============================================================================
 
-# reload time: khoảng thời gian giữa mỗi lượt di chuyển của robot (đơn vị: ms).
-# Gợi ý truyền vào QTimer.setInterval(RELOAD_TIME_MS) ở mainWindow / renderer.py.
-RELOAD_TIME_MS: int = 500  # reload time (500 ms; khoảng đã chọn: 500 - 750 ms)
+# reload time: khoang thoi gian giua moi tick (1 lan xoay quet / 1 lan tien o), don vi ms.
+#   - 200 ms/tick -> 1.0 s/o (mac dinh hien tai)
+#   - 300 ms/tick -> 1.5 s/o
+#   - 500 ms/tick -> 2.5 s/o
+RELOAD_TIME_MS: int = 50 # reload time (ms)
 
-# Mặc định N = 20 cho nhẹ; có thể tăng lên 100 khi test map khó / không ngẫu nhiên.
+# So luong particles: mac dinh N = 20 cho nhe; co the tang len 100 cho map kho.
 DEFAULT_NUM_PARTICLES: int = 20
 
-# Nhiễu mặc định = 0.0 (đặt > 0.0 khi debug để kích hoạt đầy đủ EKF & resampling).
-DEFAULT_MOTION_NOISE_TRANS: float = 0.0  # độ lệch chuẩn quãng đường (cell)
-DEFAULT_MOTION_NOISE_ROT: float = 0.0  # độ lệch chuẩn góc quay (rad)
-DEFAULT_LIDAR_RANGE_NOISE: float = 0.0  # độ lệch chuẩn khoảng cách LiDAR (cell)
-DEFAULT_LIDAR_BEARING_NOISE: float = 0.0  # độ lệch chuẩn góc đo LiDAR (rad)
+# Nhieu mac dinh = 0.0 (dat > 0.0 khi debug de kich hoat day du EKF & resampling).
+DEFAULT_MOTION_NOISE_TRANS: float = 0.0    # do lech chuan quang duong (cell)
+DEFAULT_MOTION_NOISE_ROT: float = 0.0      # do lech chuan goc quay (rad)
+DEFAULT_LIDAR_RANGE_NOISE: float = 0.0     # do lech chuan khoang cach LiDAR (cell)
+DEFAULT_LIDAR_BEARING_NOISE: float = 0.0   # do lech chuan goc do LiDAR (rad)
 
-# Ngưỡng liên kết dữ liệu landmark (nhỏ hơn khoảng cách giữa 2 ô kề nhau = 1.0).
+# Nguong lien ket du lieu landmark (nho hon khoang cach giua 2 o ke nhau = 1.0).
 DEFAULT_ASSOCIATION_THRESHOLD: float = 0.5
 
-# Ký hiệu ô trên lưới nội bộ slamMap.
-CELL_UNKNOWN: str = "?"
-CELL_EMPTY: str = " "
-CELL_OBSTACLE: str = "#"
-CELL_DEAD_END: str = "x"
-CELL_VISITED: str = "."
+# So luot quet de xoay du 360 do tai 1 o (4 huong: 0, 90, 180, 270).
+FULL_SCAN_STEPS: int = 4
+
+# Ky hieu o tren luoi noi bo slamMap.
+CELL_UNKNOWN: str = "?"        # chua quet
+CELL_SCANNED_FREE: str = " "   # da quet thay trong, chua di qua
+CELL_VISITED: str = "."        # da quet va da di qua / da to
+CELL_OBSTACLE: str = "#"       # da quet thay vat can
+
+# Ten cac pha dieu huong.
+PHASE_EXPLORE: str = "explore"  # Pha 1: quet het reachable frontier
+PHASE_FILL: str = "fill"        # Pha 2: to not cac o CELL_SCANNED_FREE con sot
+PHASE_DONE: str = "done"        # Hoan thanh ca 2 pha
 
 
 # =============================================================================
-# CẤU TRÚC DỮ LIỆU FASTSLAM 1.0
+# CAU TRUC DU LIEU FASTSLAM 1.0
 # =============================================================================
-
 
 @dataclass
 class Landmark:
-    """Một landmark (ô vật cản hoặc biên) được EKF ước lượng trong mỗi particle."""
-
-    mean: tuple[float, float]  # (row, col)
-    cov: list[list[float]]  # ma trận hiệp phương sai 2x2
+    # Mot landmark (o vat can hoac tuong ngoai bien) duoc EKF uoc luong trong particle.
+    mean: tuple[float, float]          # (row, col)
+    cov: list[list[float]]             # ma tran hiep phuong sai 2x2
 
 
 @dataclass
 class Particle:
-    """Một giả thuyết trạng thái robot + tập EKF landmarks (FastSLAM 1.0)."""
-
+    # Mot gia thuyet trang thai robot + tap EKF landmarks (FastSLAM 1.0).
     r: float
     c: float
-    theta: float  # góc hướng rad: dr = sin(theta), dc = cos(theta)
+    theta: float                       # goc huong rad: dr = sin(theta), dc = cos(theta)
     weight: float = 1.0
     landmarks: dict[int, Landmark] = field(default_factory=dict)
     next_landmark_id: int = 0
@@ -119,14 +151,9 @@ class Particle:
 # CLASS FASTSLAM 1.0
 # =============================================================================
 
-
 class FastSlam1:
-    """Bộ giải FastSLAM 1.0 (particle filter cho pose + EKF 2D cho từng landmark).
-
-    Lưu ý:
-        - Không kế thừa QObject để tách biệt hoàn toàn logic lõi khỏi PySide6.
-        - Dùng self.step() kết hợp QTimer (chu kỳ self.reload_time_ms) khi gắn UI.
-    """
+    # Bo giai FastSLAM 1.0 (particle filter cho pose + EKF 2D cho tung landmark)
+    # ket hop bam bien trai & 2 pha (Explore frontier -> Fill scanned_free).
 
     def __init__(
         self,
@@ -139,41 +166,44 @@ class FastSlam1:
         motion_noise_rot: float = DEFAULT_MOTION_NOISE_ROT,
         lidar_range_noise: float = DEFAULT_LIDAR_RANGE_NOISE,
         lidar_bearing_noise: float = DEFAULT_LIDAR_BEARING_NOISE,
-        goal_pos: tuple[int, int] | None = None,
     ) -> None:
         self.map: Any = grid_map
         self.num_particles: int = max(1, num_particles)
-        self.reload_time_ms: int = reload_time_ms  # reload time giữa mỗi lượt di chuyển
+        self.reload_time_ms: int = reload_time_ms  # reload time giua moi tick
 
-        # Thông số nhiễu: mặc định 0.0; đổi > 0.0 khi debug EKF / resampling.
+        # Thong so nhieu: mac dinh 0.0; doi > 0.0 khi debug EKF / resampling.
         self.motion_noise_trans: float = motion_noise_trans
         self.motion_noise_rot: float = motion_noise_rot
         self.lidar_range_noise: float = lidar_range_noise
         self.lidar_bearing_noise: float = lidar_bearing_noise
         self.association_threshold: float = DEFAULT_ASSOCIATION_THRESHOLD
 
-        # Đích mặc định là (rows - 1, cols - 1) vì map đánh chỉ số từ (0, 0).
-        # Nếu map có viền biên bao quanh ngoài cùng, truyền goal_pos=(rows - 2, cols - 2).
-        self.goal_pos: tuple[int, int] = (
-            goal_pos if goal_pos is not None else (grid_map.rows - 1, grid_map.cols - 1)
-        )
-
         self.rng = random.Random()
         self.robot = Robot(start_pos=start_pos, direction=direction)
 
         grid = [
-            [CELL_UNKNOWN for _ in range(grid_map.cols)] for _ in range(grid_map.rows)
+            [CELL_UNKNOWN for _ in range(grid_map.cols)]
+            for _ in range(grid_map.rows)
         ]
         self.slam_map = SlamMapBuffer(grid=grid, path=[start_pos])
         if self._in_bounds(start_pos[0], start_pos[1]):
             self.slam_map.grid[start_pos[0]][start_pos[1]] = CELL_VISITED
 
+        # Tap cac o robot da di qua va danh dau bang duong mau xanh nuoc bien.
         self.visited: set[tuple[int, int]] = {start_pos}
-        self.dead_ends: list[tuple[int, int]] = []
-        self.step_count: int = 0
+        self.last_lidar_cells: list[tuple[int, int]] = []
+
+        # Trang thai chu ky xoay quet 360 do va pha dieu huong hien tai.
+        self.scan_steps_done: int = 0
+        self._scan_start_direction: tuple[int, int] = direction
+        self.phase: str = PHASE_EXPLORE
+
+        self.tick_count: int = 0   # tong so tick (xoay quet + di chuyen)
+        self.step_count: int = 0   # tong so o robot da di chuyen
         self.done: bool = False
         self.status: str = "running"
 
+        # Mau so cua CCR: so o trong ban dau cua map.py (khong phai slam_grid).
         self._total_passable_cells: int = self._count_passable_cells()
         self.particles: list[Particle] = self._init_particles()
 
@@ -182,77 +212,98 @@ class FastSlam1:
     # -------------------------------------------------------------------------
 
     def step(self) -> dict[str, Any]:
-        """Thực hiện đúng 1 lượt quét LiDAR + cập nhật FastSLAM 1.0 + di chuyển 1 ô."""
+        # Thuc hien dung 1 tick (1 trong 4 luot quet 360 do, hoac tick thu 5 de di chuyen).
         if self.done:
             return self.get_state()
 
-        # 1. Quét LiDAR theo hướng hiện tại và cập nhật FastSLAM 1.0.
-        readings = self.robot.scan_lidar(self.map)
-        self._update_slam_grid(readings)
-        self._measurement_update(readings)
+        self.tick_count += 1
 
-        # 2. Kiểm tra điều kiện dừng (đã tới đích).
-        if self.robot.pos == self.goal_pos:
+        # Tick 1..4: xoay va quet LiDAR du 360 do quanh o hien tai.
+        if self.scan_steps_done < FULL_SCAN_STEPS:
+            if self.scan_steps_done == 0:
+                self._scan_start_direction = self.robot.direction
+            else:
+                self.robot.rotate_right()
+                self._motion_rotation_update(math.pi / 2.0)
+
+            readings = self.robot.scan_lidar(self.map)
+            self.last_lidar_cells = [rd.cell for rd in readings]
+            perceived = self._measurement_update(readings)
+            self._update_slam_grid(perceived)
+            self.scan_steps_done += 1
+            return self.get_state()
+
+        # Tick 5: da quet xong 360 do -> chon huong di tiep theo tu slam_grid.
+        self.last_lidar_cells = []
+        base_dir = self._scan_start_direction
+        est_pos = self._get_estimated_cell()
+        next_dir = self._choose_next_direction(est_pos, base_dir)
+
+        if next_dir is None:
+            self.phase = PHASE_DONE
             self.done = True
-            self.status = "reached_goal"
+            self.status = "completed"
             self.slam_map.save_path()
             return self.get_state()
 
-        # 3. Nếu 3 hướng quanh ô hiện tại bị cản, đánh dấu ngõ cụt 'x'.
-        self._mark_dead_end_if_needed()
+        # Xoay robot va particles sang huong duoc chon.
+        cur_theta = math.atan2(self.robot.direction[0], self.robot.direction[1])
+        target_theta = math.atan2(next_dir[0], next_dir[1])
+        delta_rot = wrap_angle(target_theta - cur_theta)
+        self.robot.direction = next_dir
+        self._motion_rotation_update(delta_rot)
 
-        # 4. Tìm hướng đi được bằng cách xoay phải quanh trục (không quay đầu ngay).
-        next_dir = self._choose_next_direction()
-        if next_dir is None:
-            self.done = True
-            self.status = "blocked"
+        # Bao ve vat ly khi debug nhieu > 0 lam lech pose uoc luong.
+        target_r, target_c = self.robot.peek_front()
+        if not self._in_bounds(target_r, target_c) or self.map.is_obstacle(target_r, target_c):
+            est_r, est_c = est_pos[0] + next_dir[0], est_pos[1] + next_dir[1]
+            if self._in_bounds(est_r, est_c) and self.slam_map.grid[est_r][est_c] != CELL_VISITED:
+                self.slam_map.grid[est_r][est_c] = CELL_OBSTACLE
+            self.scan_steps_done = 0
             return self.get_state()
 
-        # 5. Di chuyển 1 ô và cập nhật odometry cho particles.
+        # Tien 1 o, cap nhat odometry, path va slam_grid.
         new_pos = self.robot.move_forward()
         self._motion_translation_update(1.0)
         self.step_count += 1
 
         self.visited.add(new_pos)
         self.slam_map.path.append(new_pos)
-        if (
-            self._in_bounds(new_pos[0], new_pos[1])
-            and self.slam_map.grid[new_pos[0]][new_pos[1]] != CELL_DEAD_END
-        ):
-            self.slam_map.grid[new_pos[0]][new_pos[1]] = CELL_VISITED
 
-        # 6. Stub lưu đường đi màu xanh nước biển (3 px) sang slamMap (trong robot.py).
+        new_est_r, new_est_c = self._get_estimated_cell()
+        if self._in_bounds(new_est_r, new_est_c):
+            self.slam_map.grid[new_est_r][new_est_c] = CELL_VISITED
+
+        # Stub luu duong di mau xanh nuoc bien (3 px) sang slamMap (trong robot.py).
         self.slam_map.save_path()
 
-        # 7. Kiểm tra đích ngay sau khi đặt chân tới ô đích.
-        if self.robot.pos == self.goal_pos:
-            self.done = True
-            self.status = "reached_goal"
-
+        self.scan_steps_done = 0
+        self._scan_start_direction = self.robot.direction
         return self.get_state()
 
-    def run(self, max_steps: int | None = None) -> dict[str, Any]:
-        """Chạy liên tục không qua UI (dùng test / benchmark)."""
+    def run(self, max_ticks: int | None = None) -> dict[str, Any]:
+        # Chay lien tuc khong qua UI (dung test / benchmark).
         limit = (
-            max_steps
-            if max_steps is not None
-            else max(1, self.map.rows * self.map.cols * 8)
+            max_ticks
+            if max_ticks is not None
+            else max(1, self.map.rows * self.map.cols * 40)
         )
-        while not self.done and self.step_count < limit:
+        while not self.done and self.tick_count < limit:
             self.step()
         if not self.done:
             self.done = True
-            self.status = "max_steps_reached"
+            self.status = "max_ticks_reached"
         return self.get_state()
 
     def get_best_particle(self) -> Particle:
-        """Trả về particle có trọng số lớn nhất."""
+        # Tra ve particle co trong so lon nhat.
         return max(self.particles, key=lambda p: p.weight)
 
     def get_state(self) -> dict[str, Any]:
-        """Xuất snapshot trạng thái cho renderer.py / mainWindow (PySide6)."""
+        # Xuat snapshot trang thai cho render.py / MainWindow.py (PySide6).
         best = self.get_best_particle()
-        rate = (
+        # CCR = so o robot da danh dau (duong mau xanh) / so o trong ban dau cua map.py.
+        ccr = (
             len(self.visited) / self._total_passable_cells
             if self._total_passable_cells > 0
             else 0.0
@@ -260,19 +311,23 @@ class FastSlam1:
         return {
             "pos": self.robot.pos,
             "direction": self.robot.direction,
-            "goal_pos": self.goal_pos,
+            "phase": self.phase,
             "step_count": self.step_count,
+            "tick_count": self.tick_count,
+            "scan_steps_done": self.scan_steps_done,
             "done": self.done,
             "status": self.status,
             "path": list(self.slam_map.path),
             "path_color": self.slam_map.path_color,
             "path_width_px": self.slam_map.path_width_px,
-            "dead_ends": list(self.dead_ends),
+            "lidar_cells": list(self.last_lidar_cells),
             "slam_grid": [row[:] for row in self.slam_map.grid],
+            "cell_counts": self._count_cell_states(),
             "visited_count": len(self.visited),
             "passable_count": self._total_passable_cells,
-            "coverage_rate": rate,
+            "ccr": ccr,
             "best_particle_pose": (best.r, best.c, best.theta),
+            "landmarks": [lm.mean for lm in best.landmarks.values()],
             "landmark_count": len(best.landmarks),
             "reload_time_ms": self.reload_time_ms,
         }
@@ -315,13 +370,13 @@ class FastSlam1:
             p.r += dist * math.sin(p.theta)
             p.c += dist * math.cos(p.theta)
 
-    def _measurement_update(self, readings: list[LidarReading]) -> None:
-        # Chỉ vật cản và biên là landmark trong FastSLAM 1.0.
-        obstacle_readings = [rd for rd in readings if rd.is_blocked]
-        if not obstacle_readings:
-            return
-
-        for rd in obstacle_readings:
+    def _measurement_update(
+        self, readings: list[LidarReading]
+    ) -> list[tuple[float, float, bool]]:
+        # Tra ve danh sach (z_range, z_bearing, is_blocked) da ap dung nhieu cam bien
+        # de cap nhat slam_grid theo dung du lieu robot nhan duoc.
+        perceived: list[tuple[float, float, bool]] = []
+        for rd in readings:
             r_noise = (
                 self.rng.gauss(0.0, self.lidar_range_noise)
                 if self.lidar_range_noise > 0.0
@@ -334,6 +389,11 @@ class FastSlam1:
             )
             z_range = max(1e-6, rd.range_dist + r_noise)
             z_bearing = wrap_angle(rd.bearing + b_noise)
+            perceived.append((z_range, z_bearing, rd.is_blocked))
+
+            # Chi vat can va tuong ngoai bien la landmark trong FastSLAM 1.0.
+            if not rd.is_blocked:
+                continue
 
             for p in self.particles:
                 lm_id = self._associate_landmark(p, z_range, z_bearing)
@@ -347,6 +407,8 @@ class FastSlam1:
             self._normalize_weights()
             if self._effective_sample_size() < self.num_particles / 2.0:
                 self._resample_particles()
+
+        return perceived
 
     def _associate_landmark(
         self, particle: Particle, z_range: float, z_bearing: float
@@ -384,8 +446,8 @@ class FastSlam1:
             ]
             h_inv = mat2_inv(h)
             q_noise = [
-                [self.lidar_range_noise**2, 0.0],
-                [0.0, self.lidar_bearing_noise**2],
+                [self.lidar_range_noise ** 2, 0.0],
+                [0.0, self.lidar_bearing_noise ** 2],
             ]
             if h_inv is None:
                 cov = q_noise
@@ -415,7 +477,7 @@ class FastSlam1:
         v_r = z_range - pred_range
         v_b = wrap_angle(z_bearing - pred_bearing)
 
-        # Khi nhiễu = 0: bỏ qua nghịch đảo ma trận Q=0, vẫn kiểm tra khớp đo lường.
+        # Khi nhieu = 0: bo qua nghich dao ma tran Q=0, van kiem tra khop do luong.
         if self.lidar_range_noise == 0.0 and self.lidar_bearing_noise == 0.0:
             return 1.0 if (abs(v_r) < 1e-6 and abs(v_b) < 1e-6) else 1e-9
 
@@ -425,8 +487,8 @@ class FastSlam1:
         ]
         ht = mat2_transpose(h)
         q_noise = [
-            [self.lidar_range_noise**2, 0.0],
-            [0.0, self.lidar_bearing_noise**2],
+            [self.lidar_range_noise ** 2, 0.0],
+            [0.0, self.lidar_bearing_noise ** 2],
         ]
 
         # S = H * Sigma * H^T + Q
@@ -439,20 +501,21 @@ class FastSlam1:
         # Kalman gain K = Sigma * H^T * S^-1
         k = mat2_mul(mat2_mul(lm.cov, ht), s_inv)
 
-        # Cập nhật mean: mu' = mu + K * v
+        # Cap nhat mean: mu' = mu + K * v
         new_r = lm.mean[0] + k[0][0] * v_r + k[0][1] * v_b
         new_c = lm.mean[1] + k[1][0] * v_r + k[1][1] * v_b
         lm.mean = (new_r, new_c)
 
-        # Cập nhật covariance: Sigma' = (I - K * H) * Sigma
+        # Cap nhat covariance: Sigma' = (I - K * H) * Sigma
         i_minus_kh = mat2_sub(identity2(), mat2_mul(k, h))
         new_cov = mat2_mul(i_minus_kh, lm.cov)
         sym_off = 0.5 * (new_cov[0][1] + new_cov[1][0])
         lm.cov = [[new_cov[0][0], sym_off], [sym_off, new_cov[1][1]]]
 
-        # Trọng số Gaussian từ innovation: N(v; 0, S)
-        maha_sq = v_r * (s_inv[0][0] * v_r + s_inv[0][1] * v_b) + v_b * (
-            s_inv[1][0] * v_r + s_inv[1][1] * v_b
+        # Trong so Gaussian tu innovation: N(v; 0, S)
+        maha_sq = (
+            v_r * (s_inv[0][0] * v_r + s_inv[0][1] * v_b)
+            + v_b * (s_inv[1][0] * v_r + s_inv[1][1] * v_b)
         )
         exponent = max(-500.0, -0.5 * maha_sq)
         norm = 1.0 / (2.0 * math.pi * math.sqrt(det_s))
@@ -475,7 +538,7 @@ class FastSlam1:
         return 1.0 / denom
 
     def _resample_particles(self) -> None:
-        """Low-variance systematic resampling (Thrun, Burgard, Fox)."""
+        # Low-variance systematic resampling (Thrun, Burgard, Fox).
         n = self.num_particles
         new_particles: list[Particle] = []
         r = self.rng.uniform(0.0, 1.0 / n)
@@ -511,117 +574,179 @@ class FastSlam1:
         )
 
     # -------------------------------------------------------------------------
-    # PRIVATE METHODS: SLAM MAP, NGÕ CỤT & ĐIỀU HƯỚNG ROBOT
+    # PRIVATE METHODS: SLAM MAP, BAM BIEN TRAI & 2 PHA (EXPLORE -> FILL)
     # -------------------------------------------------------------------------
 
-    def _update_slam_grid(self, readings: list[LidarReading]) -> None:
-        for rd in readings:
-            r, c = rd.cell
+    def _update_slam_grid(self, perceived: list[tuple[float, float, bool]]) -> None:
+        # Chieu ket qua quet theo best_particle_pose len slam_grid.
+        best = self.get_best_particle()
+        for z_range, z_bearing, is_blocked in perceived:
+            global_angle = best.theta + z_bearing
+            r = round(best.r + z_range * math.sin(global_angle))
+            c = round(best.c + z_range * math.cos(global_angle))
             if not self._in_bounds(r, c):
                 continue
-            if rd.is_blocked:
-                self.slam_map.grid[r][c] = CELL_OBSTACLE
+            if is_blocked:
+                if self.slam_map.grid[r][c] != CELL_VISITED:
+                    self.slam_map.grid[r][c] = CELL_OBSTACLE
             elif self.slam_map.grid[r][c] == CELL_UNKNOWN:
-                self.slam_map.grid[r][c] = CELL_EMPTY
+                self.slam_map.grid[r][c] = CELL_SCANNED_FREE
 
-    def _mark_dead_end_if_needed(self) -> bool:
-        """Nếu >= 3 hướng kề quanh ô hiện tại bị cản / là ngõ cụt, đánh dấu 'x'."""
-        cur_r, cur_c = self.robot.pos
-        neighbors = [
-            (cur_r - 1, cur_c),
-            (cur_r + 1, cur_c),
-            (cur_r, cur_c - 1),
-            (cur_r, cur_c + 1),
-        ]
-        blocked_count = sum(
-            1
-            for r, c in neighbors
-            if self._is_grid_blocked(r, c, include_dead_ends=True)
+    def _get_estimated_cell(self) -> tuple[int, int]:
+        best = self.get_best_particle()
+        return (round(best.r), round(best.c))
+
+    def _left_wall_dirs(
+        self, base_dir: tuple[int, int]
+    ) -> tuple[tuple[int, int], ...]:
+        # Thu tu uu tien bam bien trai: Trai -> Thang -> Phai -> Sau.
+        dr, dc = base_dir
+        return (
+            (-dc, dr),    # trai
+            (dr, dc),     # thang
+            (dc, -dr),    # phai
+            (-dr, -dc),   # sau
         )
-        if blocked_count >= 3:
-            self.slam_map.grid[cur_r][cur_c] = CELL_DEAD_END
-            if self.robot.pos not in self.dead_ends:
-                self.dead_ends.append(self.robot.pos)
-            return True
-        return False
 
-    def _choose_next_direction(self) -> tuple[int, int] | None:
-        """Ưu tiên đi thẳng; nếu gặp cản thì xoay phải đến khi tìm được ô trống."""
-        # Lượt 1: tránh vật cản, biên và ô ngõ cụt 'x'.
-        for attempt in range(4):
-            front_r, front_c = self.robot.peek_front()
-            if not self._is_grid_blocked(front_r, front_c, include_dead_ends=True):
-                return self.robot.direction
-            self.robot.rotate_right()
-            self._motion_rotation_update(math.pi / 2.0)
-            if attempt < 3:
-                readings = self.robot.scan_lidar(self.map)
-                self._update_slam_grid(readings)
-                self._measurement_update(readings)
+    def _choose_next_direction(
+        self, cur_pos: tuple[int, int], base_dir: tuple[int, int]
+    ) -> tuple[int, int] | None:
+        # Neu dang o Pha 2 nhung lai lo ra frontier moi (vi du khi bat nhieu > 0),
+        # quay lai Pha 1 de quet het truoc.
+        if (
+            self.phase == PHASE_FILL
+            and self._find_bfs_direction_to_frontier(cur_pos, base_dir) is not None
+        ):
+            self.phase = PHASE_EXPLORE
 
-        # Lượt 2 (fallback): nếu bị bao quanh bởi 'x', cho phép đi qua ô trống vật lý để thoát.
-        for _ in range(4):
-            front_r, front_c = self.robot.peek_front()
-            if not self._is_grid_blocked(front_r, front_c, include_dead_ends=False):
-                return self.robot.direction
-            self.robot.rotate_right()
-            self._motion_rotation_update(math.pi / 2.0)
+        # 1. Bam bien trai: uu tien o ke da quet trong nhung chua di qua (" ").
+        for dr, dc in self._left_wall_dirs(base_dir):
+            nr, nc = cur_pos[0] + dr, cur_pos[1] + dc
+            if self._in_bounds(nr, nc) and self.slam_map.grid[nr][nc] == CELL_SCANNED_FREE:
+                return (dr, dc)
+
+        # 2. Pha 1 (explore): BFS tren slam_grid toi reachable frontier gan nhat.
+        if self.phase == PHASE_EXPLORE:
+            frontier_dir = self._find_bfs_direction_to_frontier(cur_pos, base_dir)
+            if frontier_dir is not None:
+                return frontier_dir
+            # Het reachable frontier -> chuyen sang Pha 2 (fill).
+            self.phase = PHASE_FILL
+
+        # 3. Pha 2 (fill): BFS tren slam_grid toi o CELL_SCANNED_FREE (" ") gan nhat.
+        fill_dir = self._find_bfs_direction_to_scanned_free(cur_pos, base_dir)
+        if fill_dir is not None:
+            return fill_dir
+
+        self.phase = PHASE_DONE
+        return None
+
+    def _find_bfs_direction(
+        self,
+        start: tuple[int, int],
+        base_dir: tuple[int, int],
+        goal_check: Callable[[int, int], bool],
+    ) -> tuple[int, int] | None:
+        if not self._in_bounds(start[0], start[1]):
+            return None
+
+        priority_dirs = self._left_wall_dirs(base_dir)
+        queue: deque[tuple[int, int]] = deque([start])
+        first_dir_map: dict[tuple[int, int], tuple[int, int]] = {}
+        seen: set[tuple[int, int]] = {start}
+
+        while queue:
+            r, c = queue.popleft()
+            if (r, c) != start and goal_check(r, c):
+                return first_dir_map[(r, c)]
+
+            for dr, dc in priority_dirs:
+                nr, nc = r + dr, c + dc
+                if not self._in_bounds(nr, nc) or (nr, nc) in seen:
+                    continue
+                if self.slam_map.grid[nr][nc] not in (CELL_SCANNED_FREE, CELL_VISITED):
+                    continue
+                seen.add((nr, nc))
+                first_dir_map[(nr, nc)] = (
+                    (dr, dc) if (r, c) == start else first_dir_map[(r, c)]
+                )
+                queue.append((nr, nc))
 
         return None
 
-    def _is_grid_blocked(
-        self, row: int, col: int, include_dead_ends: bool = True
-    ) -> bool:
-        if not self._in_bounds(row, col):
-            return True
-        if self.map.is_boundary(row, col) or self.map.is_obstacle(row, col):
-            return True
-        if include_dead_ends and self.slam_map.grid[row][col] == CELL_DEAD_END:
-            return True
+    def _find_bfs_direction_to_frontier(
+        self, start: tuple[int, int], base_dir: tuple[int, int]
+    ) -> tuple[int, int] | None:
+        return self._find_bfs_direction(start, base_dir, self._is_frontier)
+
+    def _find_bfs_direction_to_scanned_free(
+        self, start: tuple[int, int], base_dir: tuple[int, int]
+    ) -> tuple[int, int] | None:
+        return self._find_bfs_direction(
+            start,
+            base_dir,
+            lambda r, c: self.slam_map.grid[r][c] == CELL_SCANNED_FREE,
+        )
+
+    def _is_frontier(self, row: int, col: int) -> bool:
+        # Frontier: o da xac dinh di duoc nhung con it nhat 1 o ke la '?' (chua xac dinh).
+        if self.slam_map.grid[row][col] not in (CELL_SCANNED_FREE, CELL_VISITED):
+            return False
+        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            nr, nc = row + dr, col + dc
+            if self._in_bounds(nr, nc) and self.slam_map.grid[nr][nc] == CELL_UNKNOWN:
+                return True
         return False
+
+    def _count_cell_states(self) -> dict[str, int]:
+        counts = {
+            "unknown": 0,
+            "scanned_free": 0,
+            "visited": 0,
+            "obstacle": 0,
+        }
+        for row in self.slam_map.grid:
+            for cell in row:
+                if cell == CELL_UNKNOWN:
+                    counts["unknown"] += 1
+                elif cell == CELL_SCANNED_FREE:
+                    counts["scanned_free"] += 1
+                elif cell == CELL_VISITED:
+                    counts["visited"] += 1
+                elif cell == CELL_OBSTACLE:
+                    counts["obstacle"] += 1
+        return counts
 
     def _in_bounds(self, row: int, col: int) -> bool:
         return 0 <= row < self.map.rows and 0 <= col < self.map.cols
 
     def _count_passable_cells(self) -> int:
+        # Dem toan bo o FREE trong map.py ban dau (mau so cua CCR).
         count = 0
         for r in range(self.map.rows):
             for c in range(self.map.cols):
-                if not self.map.is_boundary(r, c) and not self.map.is_obstacle(r, c):
+                if not self.map.is_obstacle(r, c):
                     count += 1
         return count
 
 
 if __name__ == "__main__":
-
     class _DummyMap:
-        """Map giả lập đúng tên method của map.py để test nhanh."""
-
         def __init__(self, rows: int, cols: int) -> None:
             self.rows = rows
             self.cols = cols
             self._obstacles: set[tuple[int, int]] = set()
 
         def generate(self) -> None:
-            # Có sẵn ngõ cụt tại (0, 3) và (3, 0), đường thông từ (0, 0) -> (4, 4).
             self._obstacles = {
                 (0, 4),
-                (1, 0),
-                (1, 2),
-                (1, 3),
-                (1, 4),
-                (2, 0),
-                (2, 2),
-                (2, 3),
-                (2, 4),
-                (4, 0),
-                (4, 1),
-                (4, 2),
-                (4, 3),
+                (1, 0), (1, 2), (1, 3), (1, 4),
+                (2, 0), (2, 2), (2, 3), (2, 4),
+                (4, 0), (4, 1), (4, 2), (4, 3),
             }
 
         def is_boundary(self, row: int, col: int) -> bool:
-            return row < 0 or col < 0 or row >= self.rows or col >= self.cols
+            return row == 0 or col == 0 or row == self.rows - 1 or col == self.cols - 1
 
         def is_obstacle(self, row: int, col: int) -> bool:
             return (row, col) in self._obstacles
@@ -635,26 +760,26 @@ if __name__ == "__main__":
     demo_map = _DummyMap(rows=5, cols=5)
     demo_map.generate()
 
-    slam = FastSlam1(
-        grid_map=demo_map,
-        num_particles=DEFAULT_NUM_PARTICLES,
-        start_pos=DEFAULT_START_POS,
-        direction=DEFAULT_DIRECTION,
-        reload_time_ms=RELOAD_TIME_MS,
-    )
+    slam = FastSlam1(grid_map=demo_map)
     result = slam.run()
+    counts = result["cell_counts"]
 
-    print(f"Status        : {result['status']}")
-    print(f"Steps         : {result['step_count']}")
-    print(f"Final pos     : {result['pos']} / Goal: {result['goal_pos']}")
-    print(f"Dead ends (x) : {result['dead_ends']}")
+    print(f"Status        : {result['status']} (phase={result['phase']})")
+    print(f"Moves / Ticks : {result['step_count']} / {result['tick_count']}")
+    print(f"Final pos     : {result['pos']}")
     print(f"Landmarks     : {result['landmark_count']}")
     print(f"Best pose     : {result['best_particle_pose']}")
     print(
-        f"Coverage rate : {result['coverage_rate']:.2%} "
+        f"CCR           : {result['ccr']:.2%} "
         f"({result['visited_count']}/{result['passable_count']})"
     )
-    print(f"Path          : {result['path']}")
+    print(
+        f"Cell states   : unknown={counts['unknown']} | "
+        f"scanned_free={counts['scanned_free']} | "
+        f"visited={counts['visited']} | "
+        f"obstacle={counts['obstacle']}"
+    )
     print("SLAM Grid:")
     for row in result["slam_grid"]:
         print(" ".join(row))
+
