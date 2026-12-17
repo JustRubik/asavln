@@ -27,6 +27,10 @@ class MapRenderer(QWidget):
 
         self.setWindowTitle("Map Renderer")
 
+    def setMap(self, world):
+        self.world = world
+        self.update()
+
     def sizeHint(self):
         from PySide6.QtCore import QSize
 

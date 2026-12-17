@@ -6,16 +6,15 @@ from collections import deque
 FREE = 0
 OBSTACLE = 1
 
-OBSTACLE_PROBABILITY = 0.18
-MAX_OBSTACLE_RATIO = 0.42
-
-CHUNK_SIZES = (3, 2)
+OBSTACLE_PROBABILITY = 0.22
+MAX_OBSTACLE_RATIO = 0.40
+CHUNK_SIZE = 5
 
 
 @dataclass(frozen=True)
 class Chunk:
     cells: tuple[tuple[int, int], ...]
-    size: int
+    size: int = CHUNK_SIZE
 
 
 class Map:
@@ -27,19 +26,25 @@ class Map:
         max_chunk_retries: int = 4,
         max_map_attempts: int = 100,
     ):
-        if rows < 10 or cols < 10:
-            raise ValueError("Map rows or cols must be at leaste 10 cells")
+        # Round dimensions down to multiples of 5.
+        self.rows = rows - rows % CHUNK_SIZE
+        self.cols = cols - cols % CHUNK_SIZE
 
-        self.rows = rows
-        self.cols = cols
+        if self.rows < 1 or self.cols < 1:
+            raise ValueError(
+                "Map dimensions must be positive "
+                "after normalization."
+            )
 
-        self.rng = Random(seed)
+        self.seed = seed
+        self.rng = Random(self.seed)
 
         self.max_chunk_retries = max_chunk_retries
         self.max_map_attempts = max_map_attempts
 
         self.grid = []
         self.chunks = []
+        self.chunk_ids = []
 
         self.generate()
 
@@ -48,80 +53,28 @@ class Map:
     # --------------------------------------------------
 
     def _build_chunks(self):
-        assigned = [
-            [False] * self.cols
-            for _ in range(self.rows)
-        ]
-
         chunks = []
-
-        def add_chunk(cells, size):
-            for r, c in cells:
-                assigned[r][c] = True
-
-            chunks.append(Chunk(tuple(cells), size))
-
-        # Create 3x3 and 2x2 chunks.
-        for size in CHUNK_SIZES:
-            for r in range(self.rows - size + 1):
-                for c in range(self.cols - size + 1):
-
-                    cells = [
-                        (r + dr, c + dc)
-                        for dr in range(size)
-                        for dc in range(size)
-                    ]
-
-                    if all(
-                        not assigned[rr][cc]
-                        for rr, cc in cells
-                    ):
-                        add_chunk(cells, size)
-
-        # Find connected components of remaining cells.
-        visited = [
-            [False] * self.cols
+        self.chunk_ids = [
+            [0] * self.cols
             for _ in range(self.rows)
         ]
 
-        directions = (
-            (-1, 0),
-            (1, 0),
-            (0, -1),
-            (0, 1),
-        )
+        chunk_id = 0
 
-        for r in range(self.rows):
-            for c in range(self.cols):
+        for r in range(0, self.rows, CHUNK_SIZE):
+            for c in range(0, self.cols, CHUNK_SIZE):
+                cells = tuple(
+                    (r + dr, c + dc)
+                    for dr in range(CHUNK_SIZE)
+                    for dc in range(CHUNK_SIZE)
+                )
 
-                if assigned[r][c] or visited[r][c]:
-                    continue
+                chunks.append(Chunk(cells))
 
-                component = []
-                queue = deque([(r, c)])
-                visited[r][c] = True
+                for cr, cc in cells:
+                    self.chunk_ids[cr][cc] = chunk_id
 
-                while queue:
-                    cr, cc = queue.popleft()
-                    component.append((cr, cc))
-
-                    for dr, dc in directions:
-                        nr = cr + dr
-                        nc = cc + dc
-
-                        if not (
-                            0 <= nr < self.rows
-                            and 0 <= nc < self.cols
-                        ):
-                            continue
-
-                        if assigned[nr][nc] or visited[nr][nc]:
-                            continue
-
-                        visited[nr][nc] = True
-                        queue.append((nr, nc))
-
-                add_chunk(component, 1)
+                chunk_id += 1
 
         return chunks
 
@@ -140,6 +93,10 @@ class Map:
                 if self.rng.random() < OBSTACLE_PROBABILITY:
                     self.grid[r][c] = OBSTACLE
 
+        # Both corner cells must always be free.
+        self.grid[0][0] = FREE
+        self.grid[self.rows - 1][self.cols - 1] = FREE
+
     # --------------------------------------------------
     # Neighbors
     # --------------------------------------------------
@@ -154,11 +111,58 @@ class Map:
             nr = r + dr
             nc = c + dc
 
-            if (
-                0 <= nr < self.rows
-                and 0 <= nc < self.cols
-            ):
+            if 0 <= nr < self.rows and 0 <= nc < self.cols:
                 yield nr, nc
+
+    # --------------------------------------------------
+    # Check corner connectivity
+    # --------------------------------------------------
+
+    def _has_path_to_other_chunk(self, start):
+        sr, sc = start
+
+        if self.grid[sr][sc] != FREE:
+            return False
+
+        start_chunk = self.chunk_ids[sr][sc]
+
+        visited = [
+            [False] * self.cols
+            for _ in range(self.rows)
+        ]
+
+        queue = deque([start])
+        visited[sr][sc] = True
+
+        while queue:
+            r, c = queue.popleft()
+
+            # Reached a free cell belonging to another chunk.
+            if self.chunk_ids[r][c] != start_chunk:
+                return True
+
+            for nr, nc in self._neighbors(r, c):
+                if visited[nr][nc]:
+                    continue
+
+                if self.grid[nr][nc] != FREE:
+                    continue
+
+                visited[nr][nc] = True
+                queue.append((nr, nc))
+
+        return False
+
+    def _check_corner_paths(self):
+        first_corner = (0, 0)
+        last_corner = (self.rows - 1, self.cols - 1)
+
+        return (
+            self.grid[0][0] == FREE
+            and self.grid[self.rows - 1][self.cols - 1] == FREE
+            and self._has_path_to_other_chunk(first_corner)
+            and self._has_path_to_other_chunk(last_corner)
+        )
 
     # --------------------------------------------------
     # Remove isolated free cells
@@ -169,7 +173,6 @@ class Map:
 
         for r in range(self.rows):
             for c in range(self.cols):
-
                 if self.grid[r][c] != FREE:
                     continue
 
@@ -199,14 +202,10 @@ class Map:
         queue = deque()
 
         def add(r, c):
-            if (
-                self.grid[r][c] == FREE
-                and not visited[r][c]
-            ):
+            if self.grid[r][c] == FREE and not visited[r][c]:
                 visited[r][c] = True
                 queue.append((r, c))
 
-        # Add all free boundary cells.
         for c in range(self.cols):
             add(0, c)
             add(self.rows - 1, c)
@@ -229,12 +228,10 @@ class Map:
 
     def _remove_enclosed(self):
         reachable = self._find_boundary_reachable()
-
         changed = False
 
         for r in range(self.rows):
             for c in range(self.cols):
-
                 if (
                     self.grid[r][c] == FREE
                     and not reachable[r][c]
@@ -283,15 +280,25 @@ class Map:
     def generate(self):
         self.chunks = self._build_chunks()
 
-        for _ in range(self.max_map_attempts):
+        attempts = self.max_map_attempts * (
+            self.max_chunk_retries + 1
+        )
 
-            for _ in range(self.max_chunk_retries + 1):
+        for _ in range(attempts):
+            self._randomize_chunks()
 
-                self._randomize_chunks()
-                self._process_obstacles()
+            # Check before post-processing.
+            if not self._check_corner_paths():
+                continue
 
-                if self.obstacle_ratio <= MAX_OBSTACLE_RATIO:
-                    return
+            self._process_obstacles()
+
+            # Check after post-processing.
+            if not self._check_corner_paths():
+                continue
+
+            if self.obstacle_ratio <= MAX_OBSTACLE_RATIO:
+                return
 
         raise RuntimeError(
             "Unable to generate a valid map. "
@@ -319,23 +326,4 @@ class Map:
 
     def set_obstacle(self, r, c, value=True):
         self.grid[r][c] = OBSTACLE if value else FREE
-
-
-# # Debug map.py
-# # Using in main.py
-#
-# from core.map import Map
-#
-# world = Map(
-#     rows=30,
-#     cols=40,
-#     seed=42,
-# )
-#
-# print(world.grid)
-# print(world.chunks)
-#
-# print("Obstacles:", world.obstacle_count)
-# print("Free:", world.free_count)
-# print("Ratio:", world.obstacle_ratio)
 

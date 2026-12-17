@@ -14,4 +14,7 @@ button = {
     "buttonB": 2.5,
     "buttonC": "hello world"
 }
+
+# Lấy button
+button["buttonA"]
 ```

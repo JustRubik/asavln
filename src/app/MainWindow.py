@@ -2,6 +2,8 @@
 # import string
 # import sys
 
+from random import randint
+
 from PySide6.QtCore import QSize
 # from PySide6.QtGui import QWindow
 from PySide6.QtWidgets import QHBoxLayout, QLayout, QMainWindow, QVBoxLayout, QWidget
@@ -60,17 +62,24 @@ class MainWindow(QMainWindow):
         self.renderer = None
 
     def GenerateMap(self):
-        world = [
-            Map( rows=16, cols=32, seed=42 ),
-            Map( rows=10, cols=10, seed=12 ),
-        ]
+        # All demo's and debug's here
+        world = {
+            "demo": Map(rows=20, cols=20, seed=randint(1, 36)),
+            "seed:8": Map(rows=20, cols=20, seed=8),
+            "seed:32": Map(rows=20, cols=20, seed=32),
+            "tiny demo": Map(rows=10, cols=10, seed=randint(1, 36)),
+        }
 
         if self.renderer is not None:
-            self.main_layout.removeWidget(self.renderer)
+            self.randomMapLayout.removeWidget(self.renderer)
             self.renderer.deleteLater()
+            self.renderer = None
 
-        self.renderer = MapRenderer(world[2])
+        self.renderer = MapRenderer(world["tiny demo"])
         self.randomMapLayout.addWidget(self.renderer)
+
+        # Debug: get seed
+        print(f"Seed: {self.renderer.world.seed}")
 
     def About(self):
         pass

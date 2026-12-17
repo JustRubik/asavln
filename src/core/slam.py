@@ -1,66 +1,38 @@
-# ./src/core/Slam.py
-# """Module FastSLAM 1.0 (pure Python, tương thích PySide6 qua vòng lặp / QTimer).
-#
-# Luồng chạy tuần tự:
-#     1. MainWindow gọi Map.generate() (và Map.set_obstacle(...) bên trong quá trình sinh map).
-#     2. Sau khi map hoàn tất, khởi tạo FastSlam1(grid_map, ...).
-#     3. Renderer / MainWindow gọi slam.step() mỗi RELOAD_TIME_MS (ví dụ bằng QTimer).
-# """
+# ./src/core/slam.py
+"""Module FastSLAM 1.0 (pure Python, tương thích PySide6 qua vòng lặp / QTimer).
+
+Luồng chạy tuần tự:
+    1. MainWindow gọi map.generate() để hoàn tất bản đồ (gồm cả set_obstacle).
+    2. Sau khi map load xong, khởi tạo FastSlam1(grid_map, ...).
+    3. Renderer / MainWindow gọi slam.step() mỗi RELOAD_TIME_MS (ví dụ bằng QTimer).
+"""
 
 from __future__ import annotations
 
 import math
 import random
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any
+
+from helper import (
+    identity2, mat2_add, mat2_det, mat2_inv, mat2_mul,
+    mat2_sub, mat2_transpose, wrap_angle,
+)
+
+from robot import (
+    DEFAULT_DIRECTION, DEFAULT_START_POS, LidarReading,
+    Robot, SlamMapBuffer,
+)
+
 
 # =============================================================================
-# INTERFACES & DANH MỤC METHOD (ĐƯỢC GOM TẠI ĐẦU FILE)
+# INTERFACES CỦA slam.py
 # -----------------------------------------------------------------------------
-# 1. External Interface từ ./src/core/Map.py (MapProtocol):
-#    - rows: int
-#    - cols: int
-#    - generate() -> Any                        [sinh map; set_obstacle chỉ chạy ở đây]
-#    - is_boundary(row: int, col: int) -> bool
-#    - is_obstacle(row: int, col: int) -> bool
-#    - set_obstacle(row: int, col: int, value: bool = True) -> None
-#      (Slam.py KHÔNG gọi set_obstacle; chỉ đọc map đã load xong.)
-#
-# 2. Interface / Stub lưu đường đi slamMap (sẽ viết module riêng sau):
-#    - SlamMapBuffer.save_path() -> None
-#    - FastSlam1.save_path_to_slam_map() -> None
-#    - Quy cách nét vẽ: màu xanh nước biển "#0000FF", rộng 3 px, đi theo tâm các cells.
-#
-# 3. Module-level math helpers (internal):
-#    - _wrap_angle(angle: float) -> float
-#    - _identity2() -> list[list[float]]
-#    - _mat2_transpose(m) -> list[list[float]]
-#    - _mat2_add(a, b) -> list[list[float]]
-#    - _mat2_sub(a, b) -> list[list[float]]
-#    - _mat2_mul(a, b) -> list[list[float]]
-#    - _mat2_det(m) -> float
-#    - _mat2_inv(m) -> list[list[float]] | None
-#
-# 4. Dataclasses:
+# 1. Dataclasses:
 #    - Landmark(mean, cov)
 #    - Particle(r, c, theta, weight, landmarks, next_landmark_id)
-#    - LidarReading(cell, is_blocked, range_dist, bearing)
-#    - SlamMapBuffer(grid, path, path_color, path_width_px, cell_centered)
-#        * save_path() -> None                                     [public stub]
 #
-# 5. Class Robot:
-#    [Public]
-#    - __init__(start_pos, direction)
-#    - rotate_right() -> tuple[int, int]
-#    - peek_front() -> tuple[int, int]
-#    - get_lidar_cells() -> list[tuple[int, int]]
-#    - move_forward() -> tuple[int, int]
-#    - scan_lidar(grid_map: MapProtocol) -> list[LidarReading]
-#    [Private]
-#    - _is_cell_blocked(grid_map: MapProtocol, row: int, col: int) -> bool
-#    - _compute_polar(target_row: int, target_col: int) -> tuple[float, float]
-#
-# 6. Class FastSlam1:
+# 2. Class FastSlam1:
 #    [Public]
 #    - __init__(grid_map, num_particles, start_pos, direction, reload_time_ms,
 #               motion_noise_trans, motion_noise_rot,
@@ -69,7 +41,6 @@ from typing import Any, Protocol
 #    - run(max_steps: int | None = None) -> dict[str, Any]
 #    - get_best_particle() -> Particle
 #    - get_state() -> dict[str, Any]
-#    - save_path_to_slam_map() -> None                         [stub comment]
 #    [Private]
 #    - _init_particles() -> list[Particle]
 #    - _motion_rotation_update(delta_rot: float) -> None
@@ -91,38 +62,14 @@ from typing import Any, Protocol
 # =============================================================================
 
 
-class MapProtocol(Protocol):
-    """Contract tương thích với module Map.py (không cần kế thừa)."""
-
-    rows: int
-    cols: int
-
-    def generate(self) -> Any: ...
-    def is_boundary(self, row: int, col: int) -> bool: ...
-    def is_obstacle(self, row: int, col: int) -> bool: ...
-    def set_obstacle(self, row: int, col: int, value: bool = True) -> None: ...
-
-
 # =============================================================================
 # CẤU HÌNH MẶC ĐỊNH (DỄ CHỈNH KHI DEBUG / BENCHMARK)
 # =============================================================================
 
 # reload time: khoảng thời gian giữa mỗi lượt di chuyển của robot (đơn vị: ms).
-# Gợi ý truyền vào QTimer.setInterval(RELOAD_TIME_MS) ở mainWindow.py / renderer.py.
+# Gợi ý truyền vào QTimer.setInterval(RELOAD_TIME_MS) ở mainWindow / renderer.py.
 RELOAD_TIME_MS: int = 500  # reload time (500 ms; khoảng đã chọn: 500 - 750 ms)
 
-# Hệ trục (row, col), 0-indexed: row tăng xuống dưới, col tăng sang phải.
-DEFAULT_START_POS: tuple[int, int] = (0, 0)
-
-# Quy ước vector hướng (dr, dc):
-#   (0, 1)  -> phải  (Đông, mặc định)
-#   (1, 0)  -> xuống (Nam)
-#   (0, -1) -> trái  (Tây)
-#   (-1, 0) -> lên   (Bắc)
-# Xoay phải 90 độ: (dr, dc) -> (dc, -dr)
-DEFAULT_DIRECTION: tuple[int, int] = (0, 1)
-
-# FastSLAM 1.0:
 # Mặc định N = 20 cho nhẹ; có thể tăng lên 100 khi test map khó / không ngẫu nhiên.
 DEFAULT_NUM_PARTICLES: int = 20
 
@@ -135,11 +82,6 @@ DEFAULT_LIDAR_BEARING_NOISE: float = 0.0  # độ lệch chuẩn góc đo LiDAR 
 # Ngưỡng liên kết dữ liệu landmark (nhỏ hơn khoảng cách giữa 2 ô kề nhau = 1.0).
 DEFAULT_ASSOCIATION_THRESHOLD: float = 0.5
 
-# Quy cách lưu/vẽ đường đi trên slamMap (stub cho module lưu sau này).
-SLAM_MAP_PATH_COLOR: str = "#0000FF"  # màu xanh nước biển
-SLAM_MAP_PATH_WIDTH_PX: int = 3  # rộng 3 px
-SLAM_MAP_CELL_CENTERED: bool = True  # đi theo tâm các cells
-
 # Ký hiệu ô trên lưới nội bộ slamMap.
 CELL_UNKNOWN: str = "?"
 CELL_EMPTY: str = " "
@@ -149,66 +91,7 @@ CELL_VISITED: str = "."
 
 
 # =============================================================================
-# MATH HELPERS (2x2 PURE PYTHON - KHÔNG CẦN NUMPY)
-# =============================================================================
-
-
-def _wrap_angle(angle: float) -> float:
-    return (angle + math.pi) % (2.0 * math.pi) - math.pi
-
-
-def _identity2() -> list[list[float]]:
-    return [[1.0, 0.0], [0.0, 1.0]]
-
-
-def _mat2_transpose(m: list[list[float]]) -> list[list[float]]:
-    return [[m[0][0], m[1][0]], [m[0][1], m[1][1]]]
-
-
-def _mat2_add(a: list[list[float]], b: list[list[float]]) -> list[list[float]]:
-    return [
-        [a[0][0] + b[0][0], a[0][1] + b[0][1]],
-        [a[1][0] + b[1][0], a[1][1] + b[1][1]],
-    ]
-
-
-def _mat2_sub(a: list[list[float]], b: list[list[float]]) -> list[list[float]]:
-    return [
-        [a[0][0] - b[0][0], a[0][1] - b[0][1]],
-        [a[1][0] - b[1][0], a[1][1] - b[1][1]],
-    ]
-
-
-def _mat2_mul(a: list[list[float]], b: list[list[float]]) -> list[list[float]]:
-    return [
-        [
-            a[0][0] * b[0][0] + a[0][1] * b[1][0],
-            a[0][0] * b[0][1] + a[0][1] * b[1][1],
-        ],
-        [
-            a[1][0] * b[0][0] + a[1][1] * b[1][0],
-            a[1][0] * b[0][1] + a[1][1] * b[1][1],
-        ],
-    ]
-
-
-def _mat2_det(m: list[list[float]]) -> float:
-    return m[0][0] * m[1][1] - m[0][1] * m[1][0]
-
-
-def _mat2_inv(m: list[list[float]]) -> list[list[float]] | None:
-    det = _mat2_det(m)
-    if abs(det) < 1e-12:
-        return None
-    inv_det = 1.0 / det
-    return [
-        [m[1][1] * inv_det, -m[0][1] * inv_det],
-        [-m[1][0] * inv_det, m[0][0] * inv_det],
-    ]
-
-
-# =============================================================================
-# CẤU TRÚC DỮ LIỆU
+# CẤU TRÚC DỮ LIỆU FASTSLAM 1.0
 # =============================================================================
 
 
@@ -232,119 +115,6 @@ class Particle:
     next_landmark_id: int = 0
 
 
-@dataclass
-class LidarReading:
-    """Kết quả quét một ô từ LiDAR phạm vi 1 ô quanh ô mục tiêu."""
-
-    cell: tuple[int, int]
-    is_blocked: bool
-    range_dist: float
-    bearing: float  # góc tương đối so với hướng hiện tại của robot
-
-
-@dataclass
-class SlamMapBuffer:
-    """Bộ đệm slamMap lưu lưới trạng thái và đường đi (sẽ nối module lưu sau)."""
-
-    grid: list[list[str]]
-    path: list[tuple[int, int]] = field(default_factory=list)
-    path_color: str = SLAM_MAP_PATH_COLOR
-    path_width_px: int = SLAM_MAP_PATH_WIDTH_PX
-    cell_centered: bool = SLAM_MAP_CELL_CENTERED
-
-    def save_path(self) -> None:
-        # TODO (module lưu slamMap sẽ viết sau):
-        # Lưu self.path lên slamMap theo quy cách:
-        #   - màu: self.path_color ("#0000FF" - xanh nước biển)
-        #   - độ rộng nét: self.path_width_px (3 px)
-        #   - tọa độ: đi theo tâm từng cell trong self.path (self.cell_centered = True)
-        pass
-
-
-# =============================================================================
-# CLASS ROBOT
-# =============================================================================
-
-
-class Robot:
-    """Robot di chuyển 1 ô/lượt theo vector hướng (dr, dc), xoay phải khi gặp cản."""
-
-    def __init__(
-        self,
-        start_pos: tuple[int, int] = DEFAULT_START_POS,
-        direction: tuple[int, int] = DEFAULT_DIRECTION,
-    ) -> None:
-        # start_pos: mặc định (0, 0) (0-indexed theo quy ước Python).
-        # direction: vector (dr, dc), mặc định (0, 1) -> sang phải (Đông).
-        #   Các hướng hợp lệ: (0, 1) phải, (1, 0) xuống, (0, -1) trái, (-1, 0) lên.
-        self.pos: tuple[int, int] = start_pos
-        self.direction: tuple[int, int] = direction
-
-    def rotate_right(self) -> tuple[int, int]:
-        """Xoay trục sang phải 90 độ theo hướng hiện tại: (dr, dc) -> (dc, -dr)."""
-        dr, dc = self.direction
-        self.direction = (dc, -dr)
-        return self.direction
-
-    def peek_front(self) -> tuple[int, int]:
-        """Trả về tọa độ ô mục tiêu ngay trước mặt robot."""
-        return (self.pos[0] + self.direction[0], self.pos[1] + self.direction[1])
-
-    def get_lidar_cells(self) -> list[tuple[int, int]]:
-        """Trả về ô mục tiêu trước mặt và 3 ô lân cận còn lại (trừ ô hiện tại).
-
-        Ví dụ hướng sang phải (0, 1):
-                 |o|
-            |R|target|o|
-                 |o|
-        """
-        target_r, target_c = self.peek_front()
-        cur_r, cur_c = self.pos
-        neighbors = [
-            (target_r - 1, target_c),
-            (target_r + 1, target_c),
-            (target_r, target_c - 1),
-            (target_r, target_c + 1),
-        ]
-        return [(target_r, target_c)] + [
-            cell for cell in neighbors if cell != (cur_r, cur_c)
-        ]
-
-    def move_forward(self) -> tuple[int, int]:
-        """Tiến 1 ô theo hướng hiện tại và trả về tọa độ mới."""
-        self.pos = self.peek_front()
-        return self.pos
-
-    def scan_lidar(self, grid_map: MapProtocol) -> list[LidarReading]:
-        """Quét ô mục tiêu + 3 ô lân cận quanh nó bằng LiDAR."""
-        readings: list[LidarReading] = []
-        for row, col in self.get_lidar_cells():
-            blocked = self._is_cell_blocked(grid_map, row, col)
-            dist, bearing = self._compute_polar(row, col)
-            readings.append(
-                LidarReading(
-                    cell=(row, col),
-                    is_blocked=blocked,
-                    range_dist=dist,
-                    bearing=bearing,
-                )
-            )
-        return readings
-
-    def _is_cell_blocked(self, grid_map: MapProtocol, row: int, col: int) -> bool:
-        if row < 0 or col < 0 or row >= grid_map.rows or col >= grid_map.cols:
-            return True
-        return bool(grid_map.is_boundary(row, col) or grid_map.is_obstacle(row, col))
-
-    def _compute_polar(self, target_row: int, target_col: int) -> tuple[float, float]:
-        dr = target_row - self.pos[0]
-        dc = target_col - self.pos[1]
-        dist = math.hypot(dr, dc)
-        heading = math.atan2(self.direction[0], self.direction[1])
-        bearing = _wrap_angle(math.atan2(dr, dc) - heading)
-        return dist, bearing
-
-
 # =============================================================================
 # CLASS FASTSLAM 1.0
 # =============================================================================
@@ -360,7 +130,7 @@ class FastSlam1:
 
     def __init__(
         self,
-        grid_map: MapProtocol,
+        grid_map: Any,
         num_particles: int = DEFAULT_NUM_PARTICLES,
         start_pos: tuple[int, int] = DEFAULT_START_POS,
         direction: tuple[int, int] = DEFAULT_DIRECTION,
@@ -371,7 +141,7 @@ class FastSlam1:
         lidar_bearing_noise: float = DEFAULT_LIDAR_BEARING_NOISE,
         goal_pos: tuple[int, int] | None = None,
     ) -> None:
-        self.map: MapProtocol = grid_map
+        self.map: Any = grid_map
         self.num_particles: int = max(1, num_particles)
         self.reload_time_ms: int = reload_time_ms  # reload time giữa mỗi lượt di chuyển
 
@@ -425,7 +195,7 @@ class FastSlam1:
         if self.robot.pos == self.goal_pos:
             self.done = True
             self.status = "reached_goal"
-            self.save_path_to_slam_map()
+            self.slam_map.save_path()
             return self.get_state()
 
         # 3. Nếu 3 hướng quanh ô hiện tại bị cản, đánh dấu ngõ cụt 'x'.
@@ -451,8 +221,8 @@ class FastSlam1:
         ):
             self.slam_map.grid[new_pos[0]][new_pos[1]] = CELL_VISITED
 
-        # 6. Stub ghi đường đi màu xanh nước biển (3 px) lên slamMap.
-        self.save_path_to_slam_map()
+        # 6. Stub lưu đường đi màu xanh nước biển (3 px) sang slamMap (trong robot.py).
+        self.slam_map.save_path()
 
         # 7. Kiểm tra đích ngay sau khi đặt chân tới ô đích.
         if self.robot.pos == self.goal_pos:
@@ -480,7 +250,7 @@ class FastSlam1:
         return max(self.particles, key=lambda p: p.weight)
 
     def get_state(self) -> dict[str, Any]:
-        """Xuất snapshot trạng thái cho renderer.py / mainWindow.py (PySide6)."""
+        """Xuất snapshot trạng thái cho renderer.py / mainWindow (PySide6)."""
         best = self.get_best_particle()
         rate = (
             len(self.visited) / self._total_passable_cells
@@ -507,10 +277,6 @@ class FastSlam1:
             "reload_time_ms": self.reload_time_ms,
         }
 
-    def save_path_to_slam_map(self) -> None:
-        """Hook stub lưu đường đi của robot vào slamMap (sẽ triển khai module sau)."""
-        self.slam_map.save_path()
-
     # -------------------------------------------------------------------------
     # PRIVATE METHODS: FASTSLAM 1.0
     # -------------------------------------------------------------------------
@@ -536,7 +302,7 @@ class FastSlam1:
                 if self.motion_noise_rot > 0.0
                 else 0.0
             )
-            p.theta = _wrap_angle(p.theta + delta_rot + rot_noise)
+            p.theta = wrap_angle(p.theta + delta_rot + rot_noise)
 
     def _motion_translation_update(self, delta_trans: float) -> None:
         for p in self.particles:
@@ -567,13 +333,12 @@ class FastSlam1:
                 else 0.0
             )
             z_range = max(1e-6, rd.range_dist + r_noise)
-            z_bearing = _wrap_angle(rd.bearing + b_noise)
+            z_bearing = wrap_angle(rd.bearing + b_noise)
 
             for p in self.particles:
                 lm_id = self._associate_landmark(p, z_range, z_bearing)
                 if lm_id is None:
                     self._init_landmark(p, z_range, z_bearing)
-                    # Trọng số mặc định cho landmark mới theo FastSLAM 1.0.
                     p.weight *= 1.0
                 else:
                     likelihood = self._update_landmark_ekf(p, lm_id, z_range, z_bearing)
@@ -617,7 +382,7 @@ class FastSlam1:
                 [dx_r / d, dx_c / d],
                 [dx_c / q, -dx_r / q],
             ]
-            h_inv = _mat2_inv(h)
+            h_inv = mat2_inv(h)
             q_noise = [
                 [self.lidar_range_noise**2, 0.0],
                 [0.0, self.lidar_bearing_noise**2],
@@ -625,7 +390,7 @@ class FastSlam1:
             if h_inv is None:
                 cov = q_noise
             else:
-                cov = _mat2_mul(_mat2_mul(h_inv, q_noise), _mat2_transpose(h_inv))
+                cov = mat2_mul(mat2_mul(h_inv, q_noise), mat2_transpose(h_inv))
 
         lm_id = particle.next_landmark_id
         particle.next_landmark_id += 1
@@ -646,9 +411,9 @@ class FastSlam1:
             return 1e-9
 
         pred_range = math.sqrt(q)
-        pred_bearing = _wrap_angle(math.atan2(dx_r, dx_c) - particle.theta)
+        pred_bearing = wrap_angle(math.atan2(dx_r, dx_c) - particle.theta)
         v_r = z_range - pred_range
-        v_b = _wrap_angle(z_bearing - pred_bearing)
+        v_b = wrap_angle(z_bearing - pred_bearing)
 
         # Khi nhiễu = 0: bỏ qua nghịch đảo ma trận Q=0, vẫn kiểm tra khớp đo lường.
         if self.lidar_range_noise == 0.0 and self.lidar_bearing_noise == 0.0:
@@ -658,21 +423,21 @@ class FastSlam1:
             [dx_r / pred_range, dx_c / pred_range],
             [dx_c / q, -dx_r / q],
         ]
-        ht = _mat2_transpose(h)
+        ht = mat2_transpose(h)
         q_noise = [
             [self.lidar_range_noise**2, 0.0],
             [0.0, self.lidar_bearing_noise**2],
         ]
 
         # S = H * Sigma * H^T + Q
-        s = _mat2_add(_mat2_mul(_mat2_mul(h, lm.cov), ht), q_noise)
-        det_s = _mat2_det(s)
-        s_inv = _mat2_inv(s)
+        s = mat2_add(mat2_mul(mat2_mul(h, lm.cov), ht), q_noise)
+        det_s = mat2_det(s)
+        s_inv = mat2_inv(s)
         if s_inv is None or det_s <= 1e-12:
             return 1.0 if (abs(v_r) < 0.25 and abs(v_b) < 0.25) else 1e-9
 
         # Kalman gain K = Sigma * H^T * S^-1
-        k = _mat2_mul(_mat2_mul(lm.cov, ht), s_inv)
+        k = mat2_mul(mat2_mul(lm.cov, ht), s_inv)
 
         # Cập nhật mean: mu' = mu + K * v
         new_r = lm.mean[0] + k[0][0] * v_r + k[0][1] * v_b
@@ -680,12 +445,12 @@ class FastSlam1:
         lm.mean = (new_r, new_c)
 
         # Cập nhật covariance: Sigma' = (I - K * H) * Sigma
-        i_minus_kh = _mat2_sub(_identity2(), _mat2_mul(k, h))
-        new_cov = _mat2_mul(i_minus_kh, lm.cov)
+        i_minus_kh = mat2_sub(identity2(), mat2_mul(k, h))
+        new_cov = mat2_mul(i_minus_kh, lm.cov)
         sym_off = 0.5 * (new_cov[0][1] + new_cov[1][0])
         lm.cov = [[new_cov[0][0], sym_off], [sym_off, new_cov[1][1]]]
 
-        # Tính trọng số Gaussian từ innovation: N(v; 0, S)
+        # Trọng số Gaussian từ innovation: N(v; 0, S)
         maha_sq = v_r * (s_inv[0][0] * v_r + s_inv[0][1] * v_b) + v_b * (
             s_inv[1][0] * v_r + s_inv[1][1] * v_b
         )
@@ -827,14 +592,10 @@ class FastSlam1:
         return count
 
 
-# =============================================================================
-# DEBUG NHANH (CHẠY TRỰC TIẾP: python3 ./src/core/Slam.py)
-# =============================================================================
-
 if __name__ == "__main__":
 
     class _DummyMap:
-        """Map giả lập đúng contract Map.py để test nhanh module Slam.py."""
+        """Map giả lập đúng tên method của map.py để test nhanh."""
 
         def __init__(self, rows: int, cols: int) -> None:
             self.rows = rows
