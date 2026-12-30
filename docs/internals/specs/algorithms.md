@@ -1,226 +1,159 @@
-# Algorithms — FastSLAM 1.0 & Điều hướng 2 pha
+# Algorithms — FastSLAM dạng lưới, Khám phá & Dẫn đường
 
-> Đặc tả thuật toán SLAM và chiến lược khám phá/phủ kín cho chương trình mô phỏng robot 2D **`asavln`**.
+> Đặc tả thuật toán SLAM, khám phá, phủ kín và dẫn đường quay về gốc cho đề tài **"Ứng dụng thuật toán SLAM (định vị và lập bản đồ đồng thời) cho định vị dẫn đường xe tự hành"**, đối chiếu trực tiếp với báo cáo `Bao_cao_SLAM (1).pdf`.
 >
-> **Thuật toán SLAM:** FastSLAM 1.0 (Rao-Blackwellized Particle Filter)\
-> **Cảm biến:** LiDAR 2D tầm 1 ô (bị chắn bởi vật cản/ngoài biên)\
-> **Chiến lược điều hướng:** Bám biên trái kết hợp BFS 2 pha (`explore` → `fill`)\
-> **Cài đặt:** Thuần Python trong `src/core/slam.py` & `src/core/helper.py` (không dùng NumPy)
+> **Thuật toán SLAM:** FastSLAM dạng lưới (Rao-Blackwellized Particle Filter + Occupancy Grid + Scan Matching)\
+> **Cảm biến:** LiDAR 2D (LDS-01, 360 tia/vòng, tầm đo 0,12–3,50 m) & Encoder hai bánh vi sai\
+> **Chiến lược điều hướng:** Frontier + Dijkstra (khám phá & phủ kín) $\rightarrow$ A\* + kéo căng đường (về gốc) $\rightarrow$ Pure Pursuit (bám đường)\
+> **Cài đặt thực tế (Webots):** Ngôn ngữ C trong `fastslam_controller.c`
 
 ---
 
 ## 1. Phạm vi
 
-Tài liệu này mô tả chính xác các thuật toán đang được cài đặt trong mã nguồn của project `asavln`:
+Tài liệu này đặc tả chính xác các thuật toán được trình bày trong báo cáo `Bao_cao_SLAM (1).pdf`:
 
-1. Mô hình trạng thái (pose, landmark, particle, `slam_grid`).
-2. Mô hình chuyển động (quay 90° và tiến 1 ô).
-3. Mô hình cảm biến LiDAR phạm vi 1 ô (Phương án A — bị chắn).
-4. FastSLAM 1.0: Data Association, khởi tạo landmark, cập nhật EKF $2 \times 2$, trọng số particle, chuẩn hóa và Low-variance Systematic Resampling.
-5. Chiến lược điều hướng 2 pha (`explore` → `fill`) và điều kiện dừng.
-6. Chỉ số đánh giá độ phủ `CCR`.
-
----
-
-## 2. Biểu diễn trạng thái
-
-### 2.1 Pose robot & Hệ tọa độ lưới
-
-Môi trường là lưới 2D $(r, c)$ với `0 <= r < rows`, `0 <= c < cols`, gốc `(0, 0)` ở góc trên bên trái.
-
-* **Vị trí thực tế (`Robot.pos`):** $(r, c) \in \mathbb{Z}^2$, mặc định `(0, 0)`.
-* **Vector hướng (`Robot.direction`):** $(dr, dc)$, mặc định `(0, 1)` (hướng phải / Đông).
-* **Góc hướng ($\theta$):**
-
-$$
-\theta = \operatorname{atan2}(dr, dc) \in [-\pi, \pi)
-$$
-
-Do đó:
-
-$$
-dr = \sin(\theta), \quad dc = \cos(\theta)
-$$
-
-### 2.2 Landmark (`Landmark`)
-
-Mỗi vật cản hoặc ô tường ngoài biên được quan sát bởi LiDAR là một landmark điểm 2D:
-
-$$
-\mathbf{m}_j = \begin{bmatrix} \mu_r \\ \mu_c \end{bmatrix}, \quad \boldsymbol{\Sigma}_j \in \mathbb{R}^{2\times 2}
-$$
-
-### 2.3 Particle (`Particle`)
-
-Mỗi particle $i \in \{1, \dots, N\}$ (mặc định $N = 20$) lưu:
-
-* Pose liên tục $(r, c, \theta)$.
-* Trọng số $w_i$ (khởi tạo đồng đều $1/N$).
-* Từ điển landmark riêng `landmarks: dict[int, Landmark]` và bộ đếm `next_landmark_id`.
-
-### 2.4 Trạng thái các ô trên `slam_grid`
-
-Khác với bản đồ landmark nội bộ của từng particle, `slam_map.grid` dùng để trực quan hóa và điều hướng BFS với 4 trạng thái tách biệt:
-
-| Ký hiệu | Hằng số | Ý nghĩa |
-| :---: | :--- | :--- |
-| `?` | `CELL_UNKNOWN` | Chưa quét (chưa biết trống hay vật cản) |
-| `" "` | `CELL_SCANNED_FREE` | Đã quét thấy trống, **chưa đi qua / chưa tô** |
-| `.` | `CELL_VISITED` | Đã quét **và** đã đi qua / đã tô |
-| `#` | `CELL_OBSTACLE` | Đã quét thấy vật cản |
+1. Mô hình động học vi sai hai bánh và mô hình quan sát LiDAR 2D.
+2. Bản đồ lưới chiếm dụng (*occupancy grid*) theo biểu diễn *log-odds* và cơ chế bảo vệ tường.
+3. Thuật toán FastSLAM dạng lưới với 30 hạt: dự đoán, khớp vòng quét trường khả năng (*likelihood field*), tính trọng số, lấy mẫu lại phương sai thấp và cập nhật bản đồ.
+4. Chiến lược khám phá *Frontier* + *Dijkstra*, phủ kín vùng trống và tránh vật cản gần / thoát kẹt.
+5. Thuật toán tìm đường quay về gốc tọa độ $(0, 0)$ bằng $A^*$ với heuristic octile và làm mượt đường đi.
+6. Bộ điều khiển bám đường *Pure Pursuit*.
 
 ---
 
-## 3. FastSLAM 1.0
+## 2. Mô hình robot & Cảm biến
 
-FastSLAM phân tách bài toán ước lượng đồng thời quỹ đạo $x_{1:t}$ và bản đồ landmark $m$ thành:
+### 2.1 Mô hình động học vi sai hai bánh
 
-$$
-p(x_{1:t}, m \mid z_{1:t}, u_{1:t}) = p(x_{1:t} \mid z_{1:t}, u_{1:t}) \prod_{j=1}^{M} p(m_j \mid x_{1:t}, z_{1:t}, u_{1:t})
-$$
-
-### 3.1 Mô hình chuyển động (Motion Model)
-
-Trong `FastSlam1`, chuyển động được tách thành 2 bước rời rạc:
-
-1. **Xoay (`_motion_rotation_update`):**
+Robot TurtleBot3 Burger có bán kính bánh $R = 0{,}033\text{ m}$ và khoảng cách hai bánh $b = 0{,}160\text{ m}$. Gọi $\Delta s_L$, $\Delta s_R$ là quãng đường bánh trái và bánh phải đi được trong một chu kỳ:
 
 $$
-\theta_i \leftarrow \operatorname{wrap\_angle}\left(\theta_i + \Delta\theta + \epsilon_{\text{rot}}\right), \quad \epsilon_{\text{rot}} \sim \mathcal{N}(0, \sigma_{\text{rot}}^2)
+\Delta s = \frac{\Delta s_L + \Delta s_R}{2}, \quad \Delta\theta = \frac{\Delta s_R - \Delta s_L}{b}
 $$
 
-2. **Tịnh tiến (`_motion_translation_update`):**
+Tư thế mới $(x', y', \theta')$ của robot được cập nhật theo:
 
 $$
-d = \Delta s + \epsilon_{\text{trans}}, \quad \epsilon_{\text{trans}} \sim \mathcal{N}(0, \sigma_{\text{trans}}^2)
+x' = x + \Delta s \cdot \cos\left(\theta + \frac{\Delta\theta}{2}\right), \quad y' = y + \Delta s \cdot \sin\left(\theta + \frac{\Delta\theta}{2}\right), \quad \theta' = \theta + \Delta\theta
 $$
 
-$$
-r_i \leftarrow r_i + d \sin(\theta_i), \quad c_i \leftarrow c_i + d \cos(\theta_i)
-$$
-
-*Mặc định trong cấu hình hiện tại:* $\sigma_{\text{trans}} = 0.0$, $\sigma_{\text{rot}} = 0.0$.
-
-### 3.2 Mô hình quan sát LiDAR (`Robot.scan_lidar`)
-
-Tại ô hiện tại và hướng `direction = (dr, dc)`, robot tính ô mục tiêu phía trước `target = (r + dr, c + dc)`:
-
-* Nếu `target` nằm ngoài lưới hoặc là vật cản (`map.is_obstacle`), tia LiDAR **bị chắn và dừng lại**, chỉ trả về phép đo tại `target` (`is_blocked = True`).
-* Nếu `target` trống, robot trả về `target` cùng tối đa 3 ô lân cận còn lại xung quanh `target` (trừ ô hiện tại).
-
-Mỗi phép đo `LidarReading` gồm khoảng cách $r$ và góc tương đối $\phi$:
+Để điều khiển theo vận tốc tuyến tính $v$ và vận tốc góc $\omega$, tốc độ góc hai bánh được tính ngược lại:
 
 $$
-z_r = \max(10^{-6}, r + \epsilon_r), \quad z_\phi = \operatorname{wrap\_angle}(\phi + \epsilon_\phi)
+\omega_l = \frac{v - \omega b / 2}{R}, \quad \omega_r = \frac{v + \omega b / 2}{R}
 $$
 
-với $\epsilon_r \sim \mathcal{N}(0, \sigma_r^2)$, $\epsilon_\phi \sim \mathcal{N}(0, \sigma_\phi^2)$ (mặc định bằng $0.0$). Chỉ các phép đo có `is_blocked == True` mới được đưa vào cập nhật landmark EKF.
+### 2.2 Mô hình quan sát LiDAR 2D
 
-### 3.3 Data Association (`_associate_landmark`)
-
-Vị trí ước lượng toàn cục của phép đo trong hệ tọa độ world:
+LiDAR LDS-01 quét $360^\circ$ (360 tia/vòng), độ phân giải góc $1^\circ$, tầm đo hợp lệ $[0{,}12;\ 3{,}50]\text{ m}$ (khi cập nhật bản đồ chỉ tin các tia trong bán kính $2{,}5\text{ m}$). Tia thứ $i$ có khoảng cách $r$ và góc $\varphi$ chạm vật cản tại:
 
 $$
-\alpha = \theta_i + z_\phi, \quad \hat{r} = r_i + z_r \sin(\alpha), \quad \hat{c} = c_i + z_r \cos(\alpha)
+x_i = x + r \cdot \cos(\theta + \varphi), \quad y_i = y + r \cdot \sin(\theta + \varphi)
 $$
 
-Tìm landmark $j$ có khoảng cách Euclid nhỏ nhất tới $(\hat{r}, \hat{c})$:
-
-$$
-d = \sqrt{(\hat{r} - \mu_{j,r})^2 + (\hat{c} - \mu_{j,c})^2}
-$$
-
-Nếu $d < \gamma$ với ngưỡng `DEFAULT_ASSOCIATION_THRESHOLD = 0.5`, liên kết phép đo với landmark $j$; ngược lại khởi tạo landmark mới.
-
-### 3.4 Khởi tạo Landmark (`_init_landmark`)
-
-* Mean ban đầu: $(\mu_r, \mu_c) = (\hat{r}, \hat{c})$.
-* Covariance ban đầu:
-  * Nếu $\sigma_r = \sigma_\phi = 0$: $\boldsymbol{\Sigma} = \mathbf{0}_{2\times 2}$.
-  * Ngược lại, dùng nghịch đảo Jacobian $H^{-1}$:
-
-$$
-\boldsymbol{\Sigma} = H^{-1} Q (H^{-1})^T, \quad Q = \begin{bmatrix} \sigma_r^2 & 0 \\ 0 & \sigma_\phi^2 \end{bmatrix}
-$$
-
-### 3.5 Cập nhật Landmark bằng EKF (`_update_landmark_ekf`)
-
-Với $dx_r = \mu_r - r_i$, $dx_c = \mu_c - c_i$, $q = dx_r^2 + dx_c^2$, $\hat{z}_r = \sqrt{q}$:
-
-$$
-\hat{z}_\phi = \operatorname{wrap\_angle}(\operatorname{atan2}(dx_r, dx_c) - \theta_i)
-$$
-
-$$
-\boldsymbol{\nu} = \begin{bmatrix} z_r - \hat{z}_r \\ \operatorname{wrap\_angle}(z_\phi - \hat{z}_\phi) \end{bmatrix}
-$$
-
-Khi nhiễu bằng $0$, hàm trả likelihood $= 1.0$ nếu $|v_r| < 10^{-6}$ và $|v_\phi| < 10^{-6}$, ngược lại $10^{-9}$. Khi nhiễu $> 0$:
-
-$$
-H = \begin{bmatrix} dx_r / \hat{z}_r & dx_c / \hat{z}_r \\ dx_c / q & -dx_r / q \end{bmatrix}, \quad S = H \boldsymbol{\Sigma} H^T + Q
-$$
-
-$$
-K = \boldsymbol{\Sigma} H^T S^{-1}
-$$
-
-$$
-\boldsymbol{\mu}' = \boldsymbol{\mu} + K \boldsymbol{\nu}, \quad \boldsymbol{\Sigma}' = (I - KH)\boldsymbol{\Sigma}
-$$
-
-Sau khi cập nhật, phần tử chéo phụ được ép đối xứng: $\Sigma'_{01} = \Sigma'_{10} = \frac{1}{2}(\Sigma'_{01} + \Sigma'_{10})$.
-
-### 3.6 Trọng số, Chuẩn hóa & Resampling
-
-Likelihood của phép đo dùng mật độ Gaussian 2D:
-
-$$
-p(\mathbf{z}) = \max\left(10^{-12}, \frac{1}{2\pi \sqrt{\det(S)}} \exp\left(-\frac{1}{2}\boldsymbol{\nu}^T S^{-1}\boldsymbol{\nu}\right)\right)
-$$
-
-Trọng số particle được nhân với likelihood rồi chuẩn hóa về tổng $1$. Khi kích thước mẫu hiệu dụng:
-
-$$
-N_{\text{eff}} = \frac{1}{\sum_{i=1}^N w_i^2} < \frac{N}{2}
-$$
-
-thuật toán thực hiện **Low-variance Systematic Resampling**: sinh $r \sim U(0, 1/N)$ và lấy mẫu tại các mốc $U_m = r + m/N$.
-
-### 3.7 Chọn Best Particle
-
-Tại mỗi bước, pose và phép chiếu lên `slam_grid` được lấy từ particle có trọng số lớn nhất:
-
-$$
-i^* = \arg\max_i w_i
-$$
+*(Trong mã nguồn có cộng thêm độ lệch lắp đặt LiDAR $0{,}03\text{ m}$ về phía sau tâm robot).*
 
 ---
 
-## 4. Chu kỳ tại mỗi ô & Điều hướng 2 pha
+## 3. Bản đồ lưới chiếm dụng (*Occupancy Grid*)
 
-### 4.1 Chu kỳ 5 tick/ô
+Mỗi hạt giữ một bản đồ lưới *log-odds* kích thước $480 \times 480$ ô, độ phân giải $0{,}025\text{ m/ô}$ (phủ $12 \times 12\text{ m}$, tức $\pm 6\text{ m}$ quanh điểm xuất phát).
 
-* **Tick 1:** Quét LiDAR theo hướng đi vào ô hiện tại (giữ nguyên hướng).
-* **Tick 2 – 4:** Xoay phải $90^\circ$ và quét LiDAR để hoàn tất quét $360^\circ$ (`FULL_SCAN_STEPS = 4`).
-* **Tick 5:** Chọn hướng di chuyển tiếp theo, quay robot sang hướng đó, tiến 1 ô và đánh dấu `CELL_VISITED`.
+Biểu diễn *log-odds* của xác suất chiếm dụng $p$:
 
-### 4.2 Điều hướng 2 pha (`explore` → `fill`)
+$$
+l = \ln\left(\frac{p}{1 - p}\right), \quad l_t(c) = l_{t-1}(c) + l_{\text{đo}}(c)
+$$
 
-1. **Bám biên trái tại chỗ:** Luôn ưu tiên ô kề là `CELL_SCANNED_FREE` (`" "`) theo thứ tự: **Trái $(-dc, dr)$ → Thẳng $(dr, dc)$ → Phải $(dc, -dr)$ → Sau $(-dr, -dc)$**.
-2. **Pha 1 (`PHASE_EXPLORE = "explore"`):** Nếu xung quanh không còn ô `" "`, chạy BFS xuyên qua `{" ", "."}` trên `slam_grid` để tìm *reachable frontier* gần nhất (ô đi được kề ít nhất 1 ô `"?"`). Khi không còn frontier đi tới được → chuyển sang Pha 2.
-3. **Pha 2 (`PHASE_FILL = "fill"`):** Chạy BFS xuyên qua `{" ", "."}` để tìm ô `CELL_SCANNED_FREE` (`" "`) gần nhất còn sót để robot đi qua và tô kín. Nếu trong Pha 2 xuất hiện lại frontier mới (ví dụ khi bật nhiễu $> 0$), tự quay về Pha 1.
-4. **Điều kiện dừng (`PHASE_DONE = "done"`, `status = "completed"`):** Không còn *reachable frontier* **và** không còn ô `CELL_SCANNED_FREE` có thể tiếp cận từ vị trí hiện tại.
+* **Duyệt tia Bresenham:** Các ô trống dọc theo tia (đến trước điểm chạm 1 ô) cộng $L_{\text{FREE}} = -0{,}40$; ô chứa điểm chạm cộng $L_{\text{OCC}} = +0{,}85$; tia không chạm (vô cực hoặc vượt $2{,}5\text{ m}$) chỉ đánh dấu trống.
+* **Giới hạn & phân loại:** Giá trị *log-odds* bị chặn trong $[-4;\ +4]$.
+  * Vật cản: $L > 0{,}6$
+  * Trống: $L < -0{,}3$
+  * Chưa biết: $-0{,}3 \le L \le 0{,}6$
+* **Cơ chế bảo vệ tường (chống "ăn mòn"):**
+  * Ô có $L > 1{,}6$ được coi là tường chắc chắn: không bao giờ bị xóa và chặn tia vẽ trống đi xuyên qua.
+  * Ô có $L > 0{,}6$ chỉ nhận $20\%$ bằng chứng "trống".
+* **Xử lý thân robot & tia sát tường:** Các ô nằm trọn trong thân robot được đặt là trống. Tia vô cực kẹp giữa hai tia ngắn được coi là vật cản rất gần ($< 0{,}12\text{ m}$), không vẽ trống.
 
 ---
 
-## 5. Đánh giá độ phủ (`CCR`)
+## 4. Thuật toán FastSLAM dạng lưới
+
+Bài toán SLAM đầy đủ được biểu diễn dưới dạng xác suất:
 
 $$
-\text{CCR} = \frac{|\text{visited}|}{\text{free\_count}}
+p(x_{1:t}, m \mid z_{1:t}, u_{1:t}) = p(x_{1:t} \mid z_{1:t}, u_{1:t}) \prod_{j=1}^{M} p(m_j \mid x_{1:t}, z_{1:t})
 $$
 
-Trong đó:
+Trong bản cài đặt LiDAR 2D trên Webots, nhóm sử dụng **FastSLAM dạng lưới** với $N = 30$ hạt, cập nhật mỗi $3$ bước mô phỏng ($96\text{ ms}$). Mỗi hạt giữ một tư thế $(x, y, \theta)$ và một bản đồ lưới chiếm dụng riêng.
 
-* `visited`: tập các ô robot đã thực sự đặt chân tới và đánh dấu trên `slam_map.path`.
-* `free_count`: tổng số ô `FREE` ban đầu của bản đồ gốc (`map.py`).
+### 4.1 Dự đoán chuyển động
+
+Áp dụng chuyển động đo được từ encoder kèm nhiễu ngẫu nhiên riêng cho từng hạt:
+
+* **Nhiễu quãng đường:** $5\%$ quãng đường $+ 1\text{ mm}$.
+* **Nhiễu góc:** $12\%$ góc quay $+ 0{,}002\text{ rad}$ (đặt lớn hơn vì trượt bánh xảy ra chủ yếu khi xoay).
+
+### 4.2 Khớp vòng quét (*Scan Matching*) với Trường khả năng (*Likelihood Field*)
+
+Trước khi tính trọng số, tư thế từng hạt được tinh chỉnh bằng cách khớp vòng quét LiDAR (dùng $1/4$ số tia) với bản đồ của chính hạt đó. Khả năng của điểm quét thứ $k$ cách bức tường gần nhất một khoảng $d_k$:
+
+$$
+p(z_k \mid x, m) = (1 - z_{\text{rand}})\exp\left(-\frac{d_k^2}{2\sigma_{\text{hit}}^2}\right) + z_{\text{rand}}
+$$
+
+với $\sigma_{\text{hit}} = 0{,}03\text{ m}$ và $z_{\text{rand}} = 0{,}10$. Hàm điểm được tối ưu bằng **leo đồi** (thử dịch tới/lui/trái/phải và xoay hai chiều): bước ban đầu $2\text{ cm}$ và $0{,}02\text{ rad}$, giảm một nửa khi không cải thiện và dừng khi bước đạt $1\text{ mm}$.
+
+### 4.3 Tính trọng số & Lấy mẫu lại (*Resampling*)
+
+Trọng số hạt $i$ được tích lũy ở dạng logarit:
+
+$$
+\ln w_t^{(i)} = \ln w_{t-1}^{(i)} + \gamma \sum_{k=1}^{K} \ln p\left(z_k \mid x_t^{(i)}, m^{(i)}\right)
+$$
+
+với hệ số làm mượt $\gamma < 1$ để tránh trọng số quá nhọn do các tia kề nhau không hoàn toàn độc lập. Sau khi chuẩn hóa tổng trọng số bằng $1$, tính số hạt hiệu dụng:
+
+$$
+N_{\text{eff}} = \frac{1}{\sum_{i=1}^{N} (w^{[i]})^2}
+$$
+
+Khi $N_{\text{eff}} < N/2 = 15$, thực hiện **lấy mẫu lại phương sai thấp** (*low-variance resampling*). Tư thế đầu ra để điều khiển robot là tư thế của hạt có tổng *log-likelihood* cao nhất (chỉ đổi hạt khi có hạt khác tốt hơn rõ rệt), cộng bù odometry giữa hai lần cập nhật.
+
+---
+
+## 5. Khám phá, Phủ kín & Quay về gốc
+
+### 5.1 Khám phá (*Frontier + Dijkstra*) và Phủ kín
+
+* **Frontier:** Ô trống kề ít nhất 2 ô chưa biết; gom cụm liên thông 8 hướng và bỏ các cụm ngắn hơn $0{,}20\text{ m}$.
+* **Chọn đích (Dijkstra):** Tính chi phí đường đi trên toàn lưới từ robot. Ô vật cản bị cấm; ô cách tường $< R_{\text{lethal}} = 0{,}13\text{ m}$ bị phạt rất nặng; ô cách tường $< R_{\text{soft}} = 0{,}30\text{ m}$ bị phạt tuyến tính tối đa $8$; ô chưa biết phạt thêm $3$. Điểm số đích cộng thêm $0{,}15\text{ m/rad}$ lệch hướng để ưu tiên đi thẳng.
+* **Lập lại đường:** Mỗi $1{,}0\text{ s}$ hoặc ngay khi ô trên đường trở thành vật cản (kiểm tra mỗi $0{,}3\text{ s}$).
+* **Phủ kín:** Khi hết *frontier*, tìm các vùng trống cách quỹ đạo tâm $\ge 0{,}22\text{ m}$, liên thông 4 hướng và diện tích $\ge 0{,}04\text{ m}^2$ để đi tới.
+* **Kết thúc:** Khi hết cả *frontier* lẫn vùng chưa đi qua, robot quay thêm 1 vòng xác nhận rồi chuyển sang `HOME`.
+
+
+* **Đích:** $(0, 0)$ trong hệ tọa độ thế giới, hướng cuối $0\text{ rad}$.
+* **Thuật toán $A^*$:** Đánh giá theo $f(n) = g(n) + h(n)$ với heuristic *octile*:
+
+$$
+h = \max(\Delta x, \Delta y) + (\sqrt{2} - 1)\cdot \min(\Delta x, \Delta y)
+$$
+
+* **Kéo căng đường (làm mượt):** Giảm hệ số phạt gần tường còn $0{,}3$, giữ nguyên vùng cấm $R_{\text{lethal}}$, nối thẳng các điểm nhìn thấy nhau sao cho mọi điểm cách tường tối thiểu $R_{\text{lethal}} + 0{,}05 = 0{,}18\text{ m}$.
+* **Điều kiện tới nơi:** Cách gốc $< 0{,}03\text{ m}$, xoay về hướng $0\text{ rad}$ (sai số $< 0{,}03\text{ rad}$, tối đa $8\text{ s}$), lưu `map.pgm` và dừng (`DONE`).
+
+### 5.3 Bám đường (*Pure Pursuit*) & Xử lý vật cản gần
+
+Robot nhắm tới điểm trên đường cách $0{,}25\text{ m}$ với sai lệch góc $e$:
+
+* Nếu $|e| > 0{,}9\text{ rad}$: quay tại chỗ ($\omega = \pm 1{,}2\text{ rad/s}$).
+* Ngược lại:
+
+$$
+v = 0{,}15 \cos(e)\text{ (m/s)}, \quad \omega = 2{,}2\,e\text{ (rad/s)}, \quad |\omega| \le 1{,}6\text{ rad/s}
+$$
+
+* **Tránh vật cản gần:** Dùng trực tiếp dữ liệu LiDAR 32 ms. Giảm tốc khi khoảng trống phía trước $< 0{,}20\text{ m}$, dừng tiến khi $< 0{,}04\text{ m}$.
+* **Thoát kẹt:** Kích hoạt khi có lệnh tiến nhưng $3\text{ s}$ đi chưa được $0{,}06\text{ m}$, hoặc $8\text{ s}$ không dịch chuyển quá $0{,}10\text{ m}$, hoặc có điểm LiDAR phía trước gần tâm hơn $0{,}12\text{ m}$. Quy trình: lùi $0{,}8\text{ s}$ ($0{,}08\text{ m/s}$) $\rightarrow$ quay về hướng thoáng nhất (tối đa $3\text{ s}$) $\rightarrow$ tiến $0{,}8\text{ s}$ ($0{,}10\text{ m/s}$). Mỗi đích thoát kẹt tối đa $2$ lần rồi đưa vào danh sách đen (bán kính $0{,}25\text{ m}$).

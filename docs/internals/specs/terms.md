@@ -1,39 +1,35 @@
-# Terminology — `asavln`
+# Terminology — Hệ thống SLAM (`Bao_cao_SLAM (1).pdf` & `asavln`)
 
-> Bảng thuật ngữ thống nhất cho toàn bộ mã nguồn và tài liệu của project mô phỏng **`asavln`**.
+> Bảng thuật ngữ, ký hiệu và chữ viết tắt thống nhất, đối chiếu trực tiếp với báo cáo `Bao_cao_SLAM (1).pdf`.
 
 ---
 
-## 1. Thuật ngữ chính
+## 1. Thuật ngữ & Chữ viết tắt chính
 
-| Thuật ngữ | Giải nghĩa trong project `asavln` |
+| Thuật ngữ / Ký hiệu | Ý nghĩa |
 | :--- | :--- |
-| **SLAM** | *Simultaneous Localization and Mapping* — bài toán robot đồng thời ước lượng vị trí và xây dựng bản đồ. |
-| **FastSLAM 1.0** | Biến thể Rao-Blackwellized Particle Filter dùng tập particle cho quỹ đạo robot và EKF $2 \times 2$ độc lập cho từng landmark. |
-| **Particle** | Một giả thuyết về trạng thái robot $(r, c, \theta)$, trọng số $w_i$ và từ điển landmark riêng. |
-| **Best Particle** | Particle có trọng số lớn nhất ($\arg\max_i w_i$), dùng để xuất `best_particle_pose` và chiếu lên `slam_grid`. |
-| **Landmark** | Đối tượng mốc (vật cản hoặc tường ngoài biên) được phát hiện bởi LiDAR khi `is_blocked == True`, ước lượng bằng mean $(\mu_r, \mu_c)$ và covariance $2 \times 2$. |
-| **Data Association** | Quá trình ghép một phép đo LiDAR với landmark đã biết (ngưỡng khoảng cách `0.5`) hoặc khởi tạo landmark mới. |
-| **EKF** | *Extended Kalman Filter* — bộ lọc cập nhật mean và covariance của landmark dựa trên Jacobian $H$ của mô hình range-bearing. |
-| **Innovation** | Sai khác $\boldsymbol{\nu} = \mathbf{z} - \hat{\mathbf{z}}$ giữa phép đo thực tế và phép đo dự đoán. |
-| **Resampling** | Quá trình tái lấy mẫu particle theo trọng số bằng *Low-variance Systematic Resampling* khi $N_{\text{eff}} < N/2$. |
-| **ESS ($N_{\text{eff}}$)** | *Effective Sample Size* $= 1 / \sum_i w_i^2$, đo mức độ đa dạng của tập particle. |
-| **Pose** | Tư thế robot gồm vị trí $(r, c)$ và hướng $\theta = \operatorname{atan2}(dr, dc)$. |
-| **LiDAR** | Cảm biến quét tầm 1 ô (Phương án A: bị chắn bởi vật cản hoặc tường ngoài biên), trả về `range_dist`, `bearing`, `cell` và `is_blocked`. |
-| **`slam_grid`** | Lưới 2D hiển thị và phục vụ BFS với 4 trạng thái: `?` (`CELL_UNKNOWN`), `" "` (`CELL_SCANNED_FREE`), `.` (`CELL_VISITED`), `#` (`CELL_OBSTACLE`). |
-| **Frontier** | Ô đã đi được (`" "` hoặc `.`) nhưng có ít nhất 1 ô kề 4 hướng đang là `?` (`CELL_UNKNOWN`). |
-| **Reachable Frontier** | Ô frontier có thể tiếp cận từ vị trí hiện tại bằng BFS trên `slam_grid`. |
-| **Phase 1 (`explore`)** | Pha khám phá: ưu tiên bám biên trái trên `" "`, nếu hết thì BFS tới *reachable frontier* gần nhất. |
-| **Phase 2 (`fill`)** | Pha tô kín: khi hết *reachable frontier*, BFS tới ô `" "` (`CELL_SCANNED_FREE`) gần nhất còn sót để robot đi qua. |
-| **`CCR`** | *Colored / Cells Rate* $= \text{len(visited)} / \text{free\_count}$, đo tỷ lệ số ô robot đã đi qua so với tổng số ô trống ban đầu của `map.py`. |
-| **Tick** | Một lần gọi `FastSlam1.step()` theo chu kỳ `RELOAD_TIME_MS` (`200 ms`). Mỗi ô tiêu tốn 5 tick (4 tick xoay quét $360^\circ$ + 1 tick di chuyển). |
-| **Ground Truth** | Bản đồ gốc sinh bởi `map.py`, dùng để mô phỏng va chạm/LiDAR và làm mẫu số tính `CCR`. |
-| **Seed** | Giá trị khởi tạo bộ sinh số ngẫu nhiên giúp tái lập chính xác cùng một bản đồ. |
+| **SLAM** | *Simultaneous Localization and Mapping* — định vị và lập bản đồ đồng thời. |
+| **FastSLAM** | Thuật toán SLAM dùng bộ lọc hạt Rao-Blackwellized; trong đề tài sử dụng biến thể **FastSLAM dạng lưới** với $N = 30$ hạt. |
+| **LiDAR** | *Light Detection and Ranging* — cảm biến đo khoảng cách bằng laser (trên mô phỏng dùng LDS-01 2D $360^\circ$). |
+| **Encoder** | Cảm biến đo góc quay của bánh xe trái/phải. |
+| **Odometry** | Ước lượng vị trí bằng cách cộng dồn chuyển động từ hai bánh xe (dễ bị trôi sai số khi trượt bánh). |
+| **Occupancy Grid** | Bản đồ lưới chiếm dụng — chia không gian thành các ô vuông nhỏ ($480 \times 480$ ô, $0{,}025\text{ m/ô}$). |
+| **Log-odds ($L$)** | Logarit của tỉ số giữa xác suất có và không có vật cản: $l = \ln(p / (1-p))$. |
+| **Scan Matching** | Khớp vòng quét LiDAR hiện tại với bản đồ đang có của từng hạt bằng thuật toán leo đồi. |
+| **Likelihood Field** | Trường khả năng — mô hình chấm điểm phép đo LiDAR dựa trên khoảng cách $d_k$ tới bức tường gần nhất. |
+| **Frontier** | Ranh giới giữa vùng trống đã biết và vùng chưa biết (mục tiêu khám phá). |
+| **Loop Closure** | Khép vòng — nhận diện nơi đã đi qua để xóa sai số tích lũy *(hiện chương trình chưa tích hợp riêng)*. |
+| **Pure Pursuit** | Thuật toán bám đường bằng cách nhắm tới một điểm trên quỹ đạo cách robot một khoảng nhìn trước ($0{,}25\text{ m}$). |
+| **RMSE** | *Root Mean Square Error* — căn trung bình bình phương sai số vị trí. |
+| **$(x, y, \theta)$** | Tư thế của robot: tọa độ vị trí và góc hướng. |
+| **$(v, \omega)$** | Vận tốc tiến (tuyến tính) và vận tốc góc của robot. |
+| **$R, b$** | Bán kính bánh xe ($0{,}033\text{ m}$) và khoảng cách giữa hai bánh ($0{,}160\text{ m}$). |
+| **$N, N_{\text{eff}}$** | Tổng số hạt ($30$) và số hạt hiệu dụng $N_{\text{eff}} = 1 / \sum (w^{[i]})^2$. |
 
 ---
 
-## 2. Phân biệt nhanh các khái niệm dễ nhầm
+## 2. Phân biệt nhanh các khái niệm
 
-* **Landmark Map vs `slam_grid`:** Landmark map nằm bên trong từng `Particle` (phục vụ EKF & trọng số FastSLAM 1.0); `slam_grid` là bản đồ lưới 4 trạng thái dùng để điều hướng bám biên trái/BFS và vẽ lên `SlamMapRenderer`.
-* **`CELL_UNKNOWN` (`?`) vs `CELL_SCANNED_FREE` (`" "`):** `?` là ô chưa từng được LiDAR nhìn thấy; `" "` là ô đã được quét thấy trống nhưng robot chưa bước vào.
-* **`tick_count` vs `step_count`:** `tick_count` đếm tổng số tick (cả xoay quét lẫn tiến ô); `step_count` chỉ đếm số ô robot đã di chuyển tới.
+* **Odometry vs FastSLAM:** Odometry chỉ cộng dồn encoder (RMSE $0{,}88\text{ m}$, sai số lớn nhất $1{,}90\text{ m}$); FastSLAM kết hợp odometry + LiDAR + khớp vòng quét (RMSE $0{,}013\text{ m}$, sai số lớn nhất $0{,}024\text{ m}$).
+* **Khám phá (*Frontier*) vs Phủ kín (*Coverage*):** Khám phá dùng Dijkstra đi tới biên giữa vùng trống và vùng chưa biết để vẽ xong bản đồ ($68{,}5\text{ s}$); phủ kín đi qua các vùng trống mà thân robot chưa tiếp cận ($COVER\_R = 0{,}22\text{ m}$).
+* **Bản đồ lưới *log-odds* vs `map.pgm`:** Trong bộ nhớ, mỗi hạt lưu ma trận số thực *log-odds* bị chặn trong $[-4; +4]$; khi xuất ra `map.pgm`, bản đồ của hạt tốt nhất được quy đổi thành ảnh xám P2 (`0` = tường, `254` = trống, `205` = chưa biết).
